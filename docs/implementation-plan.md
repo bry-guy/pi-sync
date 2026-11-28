@@ -266,9 +266,16 @@ Implement:
   release. Upload failures do not block the user. The copy stays "ahead" and
   the next check retries it. A crash leaves the lease token in the binding so
   the next start releases it.
+- During the turn, after each saved message and at most every 15 seconds,
+  append the entries added so far under the same lease, without releasing it.
+  These uploads are not awaited, run one at a time, and fail silently; a
+  refusal other than an unreachable server stops them for the turn and leaves
+  the binding as it was for the settled upload.
 - While idle (every 20 seconds, and right after a session starts), compare the
   server metadata with the binding. Catch up if the server moved, or upload if
-  only local entries were added.
+  only local entries were added. While another device holds the lease, catch
+  up whenever its ETag moves, but upload nothing, leave code alone, and keep
+  refusing prompts.
 - Catching up classifies the local entries the canonical copy lacks:
   - Model or thinking changes, names, labels, and extension state are rebased
     onto the canonical head and uploaded later.

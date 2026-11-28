@@ -74,15 +74,16 @@ const CONTEXT_ENTRY_TYPES = new Set(["message", "custom_message", "compaction", 
 const shared = ((globalThis as Record<symbol, unknown>)[Symbol.for("pi-sync.shared")] ??= {
   // New sessions that continue a deleted synchronized conversation and should enroll after their first reply.
   freshEnroll: new Set<string>(),
-  // A catch-up re-opens the session file; this device's model and thinking level to restore, by file.
-  keptSettings: new Map<string, { model: ExtensionContext["model"]; thinking: ReturnType<ExtensionAPI["getThinkingLevel"]> }>(),
+  // A catch-up re-opens the session file; this device's model and thinking level to restore, by file. `holder` is
+  // the device whose running turn the catch-up followed.
+  keptSettings: new Map<string, { model: ExtensionContext["model"]; thinking: ReturnType<ExtensionAPI["getThinkingLevel"]>; holder?: string }>(),
   // The rejected-token warning shows once per process, not on every message or poll.
   tokenWarned: false,
   // The extension instance serving each session, by session id: the public handle below calls into it.
   instances: new Map<string, SyncHandle>(),
 }) as {
   freshEnroll: Set<string>;
-  keptSettings: Map<string, { model: ExtensionContext["model"]; thinking: ReturnType<ExtensionAPI["getThinkingLevel"]> }>;
+  keptSettings: Map<string, { model: ExtensionContext["model"]; thinking: ReturnType<ExtensionAPI["getThinkingLevel"]>; holder?: string }>;
   tokenWarned: boolean;
   instances: Map<string, SyncHandle>;
 };
@@ -111,7 +112,8 @@ const instanceFor = (sessionId?: string): SyncHandle => {
 type CheckOutcome = "unchanged" | "busy" | "conflict" | "refreshed";
 type CheckResult = { outcome: CheckOutcome; sessionId?: string; switched?: boolean; uploaded?: { entries: number; turns: number; pending?: number; error?: string } };
 type Replay = { sessionId: string; text: string; images?: unknown[]; compact?: { customInstructions?: string } };
-type HeldLease = { binding: SyncBinding; token: string; lost: boolean; timer?: ReturnType<typeof setInterval> };
+// `step*` is the upload of finished steps while the turn runs (uploadDuringTurn).
+type HeldLease = { binding: SyncBinding; token: string; lost: boolean; timer?: ReturnType<typeof setInterval>; stepAt: number; stepTimer?: ReturnType<typeof setTimeout>; stepUploading?: boolean; stepAgain?: boolean; stepsOff?: boolean };
 type Acquired = { ok: true; acquired: { etag: string; count?: number; session: SessionEnvelope; lease: { token: string } } } | { ok: false; message: string; holder?: string; offline?: boolean; unauthorized?: boolean };
 type Fetched = { ok: true; snapshot: SessionResponse } | { ok: false; message: string };
 
@@ -279,6 +281,10 @@ export default function syncExtension(pi: ExtensionAPI) {
   let lease: HeldLease | undefined;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let remoteWork: { ctx: ExtensionContext; holder: string; timer: ReturnType<typeof setInterval> } | undefined;
+  // The other device running this conversation's turn, as the last poll saw it.
+  let watching: string | undefined;
+  // Set while a catch-up that follows another device's turn re-opens the file.
+  let followingReopen = false;
   let pollGeneration = 0;
   let refreshDispatched = false;
   let busy: Promise<unknown> | undefined;
@@ -615,7 +621,7 @@ export default function syncExtension(pi: ExtensionAPI) {
 
   const holdLease = (ctx: ExtensionContext, binding: SyncBinding, token: string) => {
     stopHeartbeat();
-    const held: HeldLease = { binding, token, lost: false };
+    const held: HeldLease = { binding, token, lost: false, stepAt: 0 };
     held.timer = setInterval(() => {
       void clientFor(binding.serverUrl).renew(binding.canonicalSessionId, token, { timeoutMs: 5_000 }).then(
         () => { held.lost = false; },
@@ -649,12 +655,67 @@ export default function syncExtension(pi: ExtensionAPI) {
     return snapshot;
   };
 
+  // Between uploads of a running turn's steps. Tests shorten it through the heartbeat.
+  const TURN_UPLOAD_MS = Math.min(15_000, HEARTBEAT_MS);
+  /**
+   * Uploads the running turn's finished steps under its lease, which stays held, so devices following the
+   * conversation see progress: after a message is saved, at most every TURN_UPLOAD_MS, one upload at a time, never
+   * awaited by the agent, and silent when it fails. finishTurn stays the final upload and the release.
+   * The server copy may then stop on a tool call with no result (this device died mid-tool). Continuing from it is
+   * safe: pi answers such calls with a "No result provided" error result in every request it builds.
+   */
+  const uploadDuringTurn = (ctx: ExtensionContext) => {
+    const held = lease;
+    if (!held || held.stepsOff || held.stepTimer) return; // a waiting upload takes this step with it
+    if (held.stepUploading) {
+      held.stepAgain = true;
+      return;
+    }
+    // Pi saves a message after its handlers ran, and parallel tools end together: the floor lets both land first.
+    held.stepTimer = setTimeout(() => {
+      held.stepTimer = undefined;
+      if (lease !== held) return;
+      held.stepUploading = true;
+      held.stepAt = Date.now();
+      void exclusive(async () => {
+        if (lease !== held) return; // the turn ended while this waited; finishTurn uploads
+        const entries = ctx.sessionManager.getEntries() as PiEntry[];
+        const base = syncedPrefix(entries, held.binding);
+        // Appends only: a copy without a synchronized prefix would send the whole conversation every time.
+        if (!base || base === entries.length) return;
+        let next: SyncBinding | undefined;
+        try {
+          // The code snapshot recorded with the conversation stays the last finished turn's.
+          next = await upload(ctx, held.binding, held.token, held.binding.workspace);
+        } catch (error) {
+          // An unreachable server is worth the next step's try. Anything else (taken over, too large, an older
+          // server) is for the turn-end upload to handle, from the binding as it was.
+          if (!(error instanceof SyncClientError) || (error.code !== "network_error" && error.code !== "timeout")) held.stepsOff = true;
+          // A long tail goes up in several requests; those that went through are recorded.
+          const stored = await bindingFor(held.binding.nativeSessionId).catch(() => undefined);
+          if (stored && stored.lastEtag !== held.binding.lastEtag) next = stored;
+        }
+        if (!next) return;
+        held.binding = next;
+        // upload() records a settled binding; the lease is still held, and a restart after a crash releases it by this token.
+        await store.set({ ...next, leaseToken: held.token, leasePid: process.pid });
+      }).catch(() => undefined).finally(() => {
+        held.stepUploading = false;
+        if (!held.stepAgain) return;
+        held.stepAgain = false;
+        uploadDuringTurn(ctx);
+      });
+    }, Math.max(100, held.stepAt + TURN_UPLOAD_MS - Date.now()));
+    held.stepTimer.unref?.();
+  };
+
   /** Uploads the settled conversation and releases the turn's lease. Never blocks the user. */
   const finishTurn = async (ctx: ExtensionContext) => {
     const held = lease;
     if (!held) return;
     stopHeartbeat();
     lease = undefined;
+    if (held.stepTimer) clearTimeout(held.stepTimer);
     let snapshot: Snapshot | undefined;
     // Project conversations share every repository of the project instead (after the upload, below).
     const project = projectOf(ctx.cwd);
@@ -1116,9 +1177,10 @@ export default function syncExtension(pi: ExtensionAPI) {
   };
 
   /** Re-opens `target` after it was rewritten, then optionally re-sends the prompt that triggered the refresh. */
-  const reopen = async (ctx: ExtensionCommandContext, target: string, headEntryId: string, message: string | undefined, copyTitle: string | undefined, replay: Replay | undefined) => {
+  const reopen = async (ctx: ExtensionCommandContext, target: string, headEntryId: string, message: string | undefined, copyTitle: string | undefined, replay: Replay | undefined, holder?: string) => {
     // Pi adopts the model of the last reply, which may be another device's; a catch-up must not change this device's choice.
-    keptSettings.set(resolvePath(target), { model: ctx.model, thinking: pi.getThinkingLevel() });
+    keptSettings.set(resolvePath(target), { model: ctx.model, thinking: pi.getThinkingLevel(), holder });
+    followingReopen = !!holder;
     const result = await ctx.switchSession(target, {
       withSession: async (replacement) => {
         try {
@@ -1131,8 +1193,9 @@ export default function syncExtension(pi: ExtensionAPI) {
         }
         if (copyTitle) replacement.ui.notify(`Turns from this device that never synchronized were kept as “${copyTitle}”. Open it with /resume.`, "warning");
         if (message) replacement.ui.notify(message, "info");
-        // Before any replayed prompt, so the agent works on the conversation's code.
-        await arriveCode(replacement);
+        // Before any replayed prompt, so the agent works on the conversation's code. Not while `holder` is still
+        // working on it: the code arrives with the catch-up after its turn.
+        if (!holder) await arriveCode(replacement);
         if (replay?.compact) {
           replacement.compact(replay.compact);
         } else if (replay) {
@@ -1141,6 +1204,7 @@ export default function syncExtension(pi: ExtensionAPI) {
         }
       },
     });
+    followingReopen = false;
     return !result.cancelled;
   };
 
@@ -1151,6 +1215,9 @@ export default function syncExtension(pi: ExtensionAPI) {
     currentSessionId = sessionId;
     const replay = pendingReplay?.sessionId === sessionId ? pendingReplay : undefined;
     pendingReplay = undefined;
+    // Another device is mid-turn: this catch-up only shows the steps it uploaded. Uploads from here, code and the
+    // status wait until it is done.
+    const holder = mode === "auto" && !replay ? watching : undefined;
     const binding = await bindingFor(sessionId);
     const restoreReplay = (message: string) => {
       notify(ctx, message, "warning");
@@ -1196,6 +1263,7 @@ export default function syncExtension(pi: ExtensionAPI) {
           await store.set(counted);
         }
         let uploaded: CheckResult["uploaded"];
+        if (holder) return { kind: "current" as const, uploaded };
         // Already current; push idle local changes (renames, model switches) under a brief lease.
         if (localChanged(ctx, bound)) {
           const reserved = await acquire(ctx, counted);
@@ -1233,7 +1301,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     });
 
     if (result.kind === "refused") {
-      if (mode !== "check" || replay) restoreReplay(result.message);
+      if ((mode !== "check" && !holder) || replay) restoreReplay(result.message);
       return { outcome: "busy", sessionId };
     }
     if (result.kind === "current") {
@@ -1245,7 +1313,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     }
     // Automatic catch-ups stay quiet: the new turns appearing is the signal.
     const message = mode === "manual" ? "Synchronized conversation refreshed." : undefined;
-    await reopen(ctx, result.target, result.written.headEntryId, message, result.written.copyTitle, replay);
+    await reopen(ctx, result.target, result.written.headEntryId, message, result.written.copyTitle, replay, holder);
     return { outcome: result.written.copyTitle ? "conflict" : "refreshed", sessionId, switched: true };
   };
 
@@ -1320,8 +1388,12 @@ export default function syncExtension(pi: ExtensionAPI) {
       return;
     }
     showRemoteWork(ctx, metadata.leaseHolder ?? undefined);
+    // Another process on this device (a background run) writes the very file this copy reads: nothing to pull.
+    watching = metadata.leaseHolder && metadata.leaseHolder !== deviceLabel ? metadata.leaseHolder : undefined;
     if (metadata.leaseHolder) {
       setStatus(ctx, `sync: in use on ${metadata.leaseHolder}`);
+      // The running device uploads its finished steps; show them. Prompts stay refused until its lease is free.
+      if (watching && metadata.etag !== binding.lastEtag) dispatchRefresh();
       return;
     }
     if (metadata.etag !== binding.lastEtag || localChanged(ctx, binding)) {
@@ -2151,9 +2223,11 @@ export default function syncExtension(pi: ExtensionAPI) {
       binding = { ...binding, materializedFile: file };
       await store.set(binding);
     }
-    setStatus(ctx, binding.state === "setup_required" ? "sync: server copy missing (/sync attach)" : "sync: on");
+    setStatus(ctx, binding.state === "setup_required" ? "sync: server copy missing (/sync attach)" : kept?.holder ? `sync: in use on ${kept.holder}` : "sync: on");
     startPoll(ctx);
-    if (event.reason === "startup" || event.reason === "resume") void arriveCode(ctx);
+    // Re-opened while following another device's turn: its status and spinner stay, and code waits for its last step.
+    if (kept?.holder) showRemoteWork(ctx, kept.holder);
+    else if (event.reason === "startup" || event.reason === "resume") void arriveCode(ctx);
   });
 
   pi.on("resources_discover", async () => {
@@ -2305,7 +2379,8 @@ export default function syncExtension(pi: ExtensionAPI) {
     else if (e?.type === "thinking_delta" && e.delta) remoteHost.pushEvent({ type: "thinking_delta", delta: e.delta });
   });
 
-  pi.on("message_end", async (event) => {
+  pi.on("message_end", async (event, ctx) => {
+    uploadDuringTurn(ctx);
     if (!remoteHost) return;
     const role = (event as { message?: { role?: string } }).message?.role;
     if (role === "assistant") remoteHost.pushEvent({ type: "message_end", role: "assistant" });
@@ -2401,6 +2476,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     }
     // Not awaited: sharing must never slow the agent down.
     void shareDuringTurn(ctx).catch(() => undefined);
+    uploadDuringTurn(ctx);
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
@@ -2453,6 +2529,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     await finishTurn(ctx);
     // Leaving: share hand edits made since the last turn, without holding up exit for long.
     const binding = currentSessionId ? await bindingFor(currentSessionId) : undefined;
-    if (binding) await Promise.race([shareBetweenTurns(ctx, binding, true).catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())]);
+    // Not on each re-open while following another device's turn: the file re-opens every few seconds then.
+    if (binding && !followingReopen) await Promise.race([shareBetweenTurns(ctx, binding, true).catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())]);
   });
 }

@@ -1,0 +1,303 @@
+// A turn running on one device shows its progress on the others: the extension against a stand-in Pi host and an
+// in-memory sync server (through globalThis.fetch).
+import assert from "node:assert/strict";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+
+for (const name of ["PI_SYNC_TOKEN", "PI_SYNC_URL"]) delete process.env[name];
+Object.assign(process.env, {
+  PI_SYNC_SERVER_URL: "http://sync.test",
+  PI_SYNC_DEVICE_LABEL: "here",
+  PI_SYNC_HEARTBEAT_MS: "250", // also the time between step uploads
+  PI_SYNC_CODE: "off",
+  PI_SYNC_ALL_SESSIONS: "off",
+  PI_SYNC_REMOTE_CONTROL: "off",
+});
+
+const { default: syncExtension } = await import("../dist/extensions/sync.js");
+const { BindingStore } = await import("../dist/src/bindings.js");
+const { materializeSessionFile } = await import("../dist/src/session/index.js");
+
+const T = "2026-01-01T00:00:00.000Z";
+const realFetch = globalThis.fetch;
+const dirs = [];
+const hosts = [];
+after(async () => {
+  for (const host of hosts) await host.emit("session_shutdown", {});
+  globalThis.fetch = realFetch;
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (check, what = "condition") => {
+  for (const deadline = Date.now() + 10_000; Date.now() < deadline; await sleep(20)) if (await check()) return;
+  assert.fail(`timed out waiting for ${what}`);
+};
+const msg = (id, parentId, role, content) => ({ type: "message", id, parentId, timestamp: T, message: { role, content } });
+const ids = (entries) => entries.map((entry) => entry.id);
+const toolCall = [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 600" } }];
+const envelope = (sessionId, entries) => ({ formatVersion: 1, sessionId, piSessionVersion: 3, createdAt: T, parentSessionId: null, headEntryId: entries.at(-1)?.id ?? "", title: "t", entries });
+
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const refuse = (status, code, details) => json(status, { error: { code, message: code, details } });
+
+/** pi-syncd's lease, append and read rules for one conversation. */
+function fakeServer(id, entries) {
+  const s = { entries: [...entries], version: 1, etag: "e1", lease: null, appends: [], refused: [], released: 0, down: false };
+  s.write = (added) => {
+    s.entries.push(...added);
+    s.etag = `e${++s.version}`;
+  };
+  const answer = (list) => ({ formatVersion: 1, session: { ...envelope(id, list), headEntryId: s.entries.at(-1).id }, etag: s.etag, count: s.entries.length });
+  s.fetch = async (url, init = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const method = init.method ?? "GET";
+    const route = `${method} ${pathname.replace(`/v1/sessions/${id}`, "") || "/"}`;
+    if (s.down) {
+      s.refused.push(`down ${route}`);
+      throw new TypeError("fetch failed");
+    }
+    const token = init.headers?.["X-Pi-Sync-Lease"];
+    const body = init.body ? JSON.parse(init.body) : {};
+    if (route === "GET /v1/sessions") {
+      return json(200, { formatVersion: 1, sessions: [{ sessionId: id, title: "t", createdAt: T, headEntryId: s.entries.at(-1).id, etag: s.etag, leaseHolder: s.lease?.holder ?? null, leaseExpiresAt: null }] });
+    }
+    if (route === "GET /") return json(200, answer(s.entries));
+    if (route === "GET /entries") {
+      const from = Number(searchParams.get("from"));
+      return json(200, { ...answer(s.entries.slice(from)), from, complete: true, ...(from > 0 ? { prevId: s.entries[from - 1].id } : {}) });
+    }
+    if (route === "POST /lease") {
+      if (s.lease && s.lease.holder !== body.holder) return refuse(423, "active_lease", { holder: s.lease.holder });
+      s.lease = { holder: body.holder, token: `token-${s.version}-${s.released}` };
+      return json(200, { ...answer([]), lease: { ...s.lease, acquiredAt: T, expiresAt: T } });
+    }
+    if (route === "POST /lease/renew") {
+      if (token !== s.lease?.token) return refuse(423, "lease_invalid");
+      return json(200, { formatVersion: 1, etag: s.etag, lease: { holder: s.lease.holder, acquiredAt: T, expiresAt: T } });
+    }
+    if (route === "DELETE /lease") {
+      if (token === s.lease?.token) {
+        s.lease = null;
+        s.released++;
+      }
+      return new Response(null, { status: 204 });
+    }
+    if (route === "POST /entries") {
+      if (token !== s.lease?.token) return refuse(423, "lease_invalid");
+      if (init.headers["If-Match"] !== s.etag || body.baseCount !== s.entries.length) {
+        s.refused.push("stale");
+        return refuse(412, "stale_etag");
+      }
+      s.write(body.entries);
+      s.appends.push({ ids: ids(body.entries), at: Date.now() });
+      return json(200, { formatVersion: 1, etag: s.etag, count: s.entries.length });
+    }
+    return refuse(404, "not_found"); // no /wait: the extension falls back to plain polling
+  };
+  return s;
+}
+
+/** As much of a Pi host as the extension uses. Like Pi, re-opening a session loads the file into a new extension instance. */
+class Host {
+  constructor(id, file) {
+    Object.assign(this, { id, file, entries: [], notes: [], statusLog: [], widgets: {}, editor: "", idle: true, handlers: new Map(), commands: new Map() });
+    hosts.push(this);
+  }
+  get status() {
+    return this.statusLog.at(-1);
+  }
+  append(entry) {
+    appendFileSync(this.file, `${JSON.stringify(entry)}\n`);
+    this.entries.push(entry);
+  }
+  async emit(name, event) {
+    let result;
+    for (const handler of this.handlers.get(name) ?? []) result = (await handler({ type: name, ...event }, this.ctx)) ?? result;
+    return result;
+  }
+  async boot(reason = "startup") {
+    this.entries = readFileSync(this.file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).slice(1);
+    const handlers = new Map();
+    this.handlers = handlers;
+    this.commands = new Map();
+    const host = this;
+    syncExtension({
+      on: (name, handler) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+      registerCommand: (name, command) => host.commands.set(name, command),
+      sendUserMessage: (text) => {
+        const [, name, args] = /^\/(\S+)\s*(.*)$/.exec(text);
+        void host.commands.get(name).handler(args, host.ctx).catch((error) => host.notes.push(`command failed: ${error.message}`));
+      },
+      appendEntry: (customType, data) => host.append({ type: "custom", customType, data, id: `c${host.entries.length}`, parentId: host.entries.at(-1)?.id ?? null, timestamp: T }),
+      exec: async () => ({ stdout: "", stderr: "", code: 1 }),
+      getThinkingLevel: () => "off",
+      setThinkingLevel: () => {},
+      setModel: async () => true,
+    });
+    this.ctx = {
+      hasUI: true,
+      mode: "interactive",
+      cwd: dirname(dirname(this.file)),
+      model: undefined,
+      ui: {
+        notify: (message) => host.notes.push(message),
+        setStatus: (_key, text) => host.statusLog.push(text),
+        setWidget: (key, lines) => { host.widgets[key] = lines; },
+        confirm: async () => false,
+        getEditorText: () => "",
+        setEditorText: (text) => { host.editor = text; },
+        theme: { fg: (_color, text) => text },
+      },
+      sessionManager: {
+        getSessionId: () => host.id,
+        getSessionFile: () => host.file,
+        getSessionDir: () => dirname(host.file),
+        getSessionName: () => undefined,
+        getEntries: () => [...host.entries],
+        getBranch: () => [...host.entries],
+        getLeafId: () => host.entries.at(-1)?.id ?? null,
+      },
+      isIdle: () => host.idle,
+      hasPendingMessages: () => false,
+      waitForIdle: async () => {},
+      navigateTree: async () => {},
+      switchSession: async (_target, options) => {
+        await host.emit("session_shutdown", { reason: "resume" });
+        await host.boot("resume");
+        await options?.withSession?.(host.ctx);
+        return { cancelled: false };
+      },
+    };
+    await this.emit("session_start", { reason });
+  }
+  /** Pi saves a message after its message_end handlers ran. */
+  async step(entry) {
+    await this.emit("message_end", { message: entry.message });
+    this.append(entry);
+  }
+}
+
+/** A device holding `local`, of which the first `synced` entries are the server's copy (etag e1). */
+async function device(local, synced = local.length) {
+  for (const host of hosts.splice(0)) await host.emit("session_shutdown", {});
+  const dir = mkdtempSync(join(tmpdir(), "pi-sync-live-"));
+  dirs.push(dir);
+  process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
+  const id = `live-${dirs.length}`;
+  const file = join(dir, "sessions", `${id}.jsonl`);
+  await materializeSessionFile(file, envelope(id, local), { cwd: dir });
+  const shared = local.slice(0, synced);
+  const store = new BindingStore(join(dir, "agent"));
+  await store.set({ nativeSessionId: id, serverUrl: "http://sync.test", canonicalSessionId: id, lastEtag: "e1", materializedFile: file, state: "ready", syncedCount: synced, syncedLastId: shared.at(-1).id, lastFingerprint: `ids-c${synced}-${shared.at(-1).id}-${shared.at(-1).id}` });
+  const server = fakeServer(id, shared);
+  globalThis.fetch = server.fetch;
+  return { host: new Host(id, file), server, binding: () => store.get(id), dir };
+}
+
+const first = [msg("u1", null, "user", "one"), msg("a1", "u1", "assistant", "echo: one")];
+
+test("a running turn uploads its finished steps under the lease, throttled, and a failed upload does not fail it", async () => {
+  const { host, server, binding } = await device(first);
+  await host.boot();
+  assert.deepEqual(await host.emit("input", { text: "go" }), { action: "continue" });
+  host.idle = false;
+
+  await host.step(msg("u2", "a1", "user", "go"));
+  await until(() => server.appends.length === 1, "the prompt to be uploaded");
+  assert.deepEqual(server.appends[0].ids, ["u2"]);
+
+  await host.step(msg("a2", "u2", "assistant", toolCall));
+  await host.emit("tool_execution_end", { toolCallId: "call-1", toolName: "bash" });
+  await host.step(msg("t2", "a2", "toolResult", [{ type: "text", text: "done" }]));
+  await until(() => server.appends.length === 2, "the tool step to be uploaded");
+  assert.deepEqual(server.appends[1].ids, ["a2", "t2"], "one upload takes every step saved since the last");
+  assert.ok(server.appends[1].at - server.appends[0].at >= 200, `uploads are spaced (${server.appends[1].at - server.appends[0].at} ms)`);
+  assert.equal(server.lease?.holder, "here", "the lease stays held");
+  assert.equal(server.released, 0);
+  await until(async () => (await binding()).leaseToken === server.lease.token, "the lease token to stay recorded, so a restart after a crash can release it");
+  assert.equal(host.status, "sync: working");
+
+  server.down = true;
+  await host.step(msg("a3", "t2", "assistant", "echo: go"));
+  await until(() => server.refused.includes("down POST /entries"), "the failed step upload");
+  assert.equal(host.status, "sync: working", "a failed step upload is silent");
+  assert.deepEqual(host.notes, []);
+  server.down = false;
+
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "u2", "a2", "t2", "a3"]);
+  assert.equal(server.lease, null, "the turn end releases the lease");
+  assert.equal(host.status, "sync: up to date");
+  assert.deepEqual([(await binding()).lastEtag, (await binding()).leaseToken], [server.etag, undefined]);
+});
+
+test("a step upload refused as stale leaves the turn-end handling as it was", async () => {
+  const { host, server, binding } = await device(first);
+  await host.boot();
+  await host.emit("input", { text: "go" });
+  host.idle = false;
+  server.write([msg("x1", "a1", "user", "written by a device that took over")]);
+
+  await host.step(msg("u2", "a1", "user", "go"));
+  await until(() => server.refused.length === 1, "the refused step upload");
+  await host.step(msg("a2", "u2", "assistant", "echo: go"));
+  await sleep(450); // longer than the time between step uploads: no second try
+
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  assert.deepEqual(server.refused, ["stale", "stale"], "one step upload, then the turn end");
+  assert.equal(host.status, "sync: newer copy elsewhere; will refresh");
+  const { lastEtag, syncedCount, leaseToken } = await binding();
+  assert.deepEqual([lastEtag, syncedCount, leaseToken], ["e1", 2, undefined]);
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "x1"]);
+});
+
+test("a device following a conversation shows the steps another device uploads mid-turn and still refuses prompts", async () => {
+  const { host, server } = await device(first);
+  server.lease = { holder: "there", token: "theirs" };
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", toolCall)]);
+  await host.boot();
+
+  await until(() => host.entries.length === 4, "the first pull");
+  assert.deepEqual(ids(host.entries), ["u1", "a1", "u2", "a2"], "a copy that stops on a tool call is shown as it is");
+  await until(() => host.widgets["pi-sync-remote"]?.[0]?.includes("Working on there…"), "the spinner after the re-open");
+  assert.equal(host.status, "sync: in use on there");
+  assert.ok(!host.statusLog.slice(host.statusLog.indexOf("sync: in use on there")).some((text) => text !== "sync: in use on there"), `the status stays: ${host.statusLog}`);
+
+  assert.deepEqual(await host.emit("input", { text: "hi" }), { action: "handled" });
+  assert.equal(host.editor, "hi", "the refused prompt goes back to the editor");
+  assert.equal(server.lease.holder, "there");
+
+  server.write([msg("t2", "a2", "toolResult", [{ type: "text", text: "done" }])]);
+  await until(() => host.entries.length === 5, "the next pull");
+  assert.equal(readdirSync(dirname(host.file)).length, 1, "no copy is made");
+  assert.deepEqual(host.notes.filter((note) => !/running on there/.test(note)), []);
+
+  // A copy that is itself mid-turn (sent while the server was unreachable) is left alone.
+  host.idle = false;
+  server.write([msg("a3", "t2", "assistant", "echo: go")]);
+  await sleep(700);
+  assert.equal(host.entries.length, 5);
+});
+
+test("following a running turn keeps this device's turns the server lacks as an unsynced copy", async () => {
+  const mine = [msg("x1", "a1", "user", "mine"), msg("x2", "x1", "assistant", "echo: mine")];
+  const { host, server } = await device([...first, ...mine], 2);
+  server.lease = { holder: "there", token: "theirs" };
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", toolCall)]);
+  await host.boot();
+
+  await until(() => host.entries.some((entry) => entry.id === "a2"), "the pull");
+  assert.deepEqual(ids(host.entries), ["u1", "a1", "u2", "a2"]);
+  const dir = dirname(host.file);
+  const copies = readdirSync(dir).filter((name) => join(dir, name) !== host.file);
+  assert.equal(copies.length, 1);
+  const copy = readFileSync(join(dir, copies[0]), "utf8");
+  assert.match(copy, /"id":"x1"[\s\S]*"id":"x2"[\s\S]*\(unsynced copy\)/);
+  assert.ok(host.notes.some((note) => /never synchronized were kept as/.test(note)), `${host.notes}`);
+  assert.equal(host.status, "sync: in use on there");
+});

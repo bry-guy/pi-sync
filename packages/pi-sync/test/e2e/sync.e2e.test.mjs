@@ -138,6 +138,24 @@ test("simultaneous use is blocked with the prompt restored, then works once the 
   assert.deepEqual(await userTexts(B), ["one", "sleep2500 long", "after"]);
 });
 
+test("a device following a conversation sees a running turn's finished steps before the turn ends", { ...opts, timeout: 90_000 }, async () => {
+  const { A, B } = await handoff();
+  const settled = () => A.events.filter((event) => event.type === "agent_settled").length;
+  const before = settled();
+  const running = A.prompt("bashtool:sleep 8;");
+  // A uploads its prompt and the tool call while the tool still runs; B pulls them under A's lease.
+  assert.deepEqual(await eventually(() => userTexts(B), ["one", "bashtool:sleep 8;"]), ["one", "bashtool:sleep 8;"]);
+  assert.equal(settled(), before, "A's turn is still running");
+  assert.equal(await eventually(() => B.status["pi-sync"], "sync: in use on A"), "sync: in use on A");
+  assert.equal(await B.prompt("during"), "handled");
+  assert.match(B.notes.at(-1), /running on A/);
+  await running;
+  assert.equal(await eventually(async () => (await B.texts()).at(-1), "assistant:echo: bashtool:sleep 8;"), "assistant:echo: bashtool:sleep 8;");
+  assert.equal(await eventually(() => B.status["pi-sync"], "sync: up to date"), "sync: up to date");
+  assert.equal(sessionFiles("A").length, 1);
+  assert.equal(sessionFiles("B").length, 1);
+});
+
 test("an idle device shows when another device is working, and clears it once the reply arrives", { ...opts, timeout: 90_000 }, async () => {
   const { A, B } = await handoff();
   const running = A.prompt("sleep4000 remote work");

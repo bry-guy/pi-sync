@@ -138,6 +138,27 @@ test("simultaneous use is blocked with the prompt restored, then works once the 
   assert.deepEqual(await userTexts(B), ["one", "sleep2500 long", "after"]);
 });
 
+test("a device following a conversation sees a running turn's finished steps before the turn ends", { ...opts, timeout: 90_000 }, async () => {
+  const { A, B } = await handoff();
+  const settled = () => A.events.filter((event) => event.type === "agent_settled").length;
+  const before = settled();
+  const running = A.prompt("bashtool:sleep 8;");
+  const t0 = Date.now();
+  const tick = setInterval(async () => console.log(Date.now() - t0, JSON.stringify(await userTexts(B)), B.status["pi-sync"], JSON.stringify(B.widgets?.["pi-sync-remote"])), 200);
+  setTimeout(() => clearInterval(tick), 4000);
+  // A uploads its prompt and the tool call while the tool still runs; B pulls them under A's lease.
+  assert.deepEqual(await eventually(() => userTexts(B), ["one", "bashtool:sleep 8;"]), ["one", "bashtool:sleep 8;"]);
+  assert.equal(settled(), before, "A's turn is still running");
+  assert.equal(await eventually(() => B.status["pi-sync"], "sync: in use on A"), "sync: in use on A");
+  assert.equal(await B.prompt("during"), "handled");
+  assert.match(B.notes.at(-1), /running on A/);
+  await running;
+  assert.equal(await eventually(async () => (await B.texts()).at(-1), "assistant:echo: bashtool:sleep 8;"), "assistant:echo: bashtool:sleep 8;");
+  assert.equal(await eventually(() => B.status["pi-sync"], "sync: up to date"), "sync: up to date");
+  assert.equal(sessionFiles("A").length, 1);
+  assert.equal(sessionFiles("B").length, 1);
+});
+
 test("an idle device shows when another device is working, and clears it once the reply arrives", { ...opts, timeout: 90_000 }, async () => {
   const { A, B } = await handoff();
   const running = A.prompt("sleep4000 remote work");
@@ -172,16 +193,17 @@ test("a device can take over from one that is stuck mid-turn; the stuck reply is
   await sleep(800);
   B.answers.push(true); // confirm the take-over
   await B.prompt("took over");
-  assert.deepEqual(await userTexts(B), ["one", "took over"]);
+  // A uploaded its prompt before it got stuck, so the shared conversation has it; its reply never made it.
+  assert.deepEqual(await userTexts(B), ["one", "sleep6000 stuck", "took over"]);
   await running;
   await sleep(4000); // A's upload is refused; its next background check catches up and keeps the reply aside
-  assert.deepEqual(await userTexts(A), ["one", "took over"]);
+  assert.deepEqual(await userTexts(A), ["one", "sleep6000 stuck", "took over"]);
   assert.equal(sessionFiles("A").length, 2, "A's stuck reply is saved as a separate copy");
   assert.ok(A.notes.some((note) => /took over/.test(note)));
   assert.ok(A.notes.some((note) => /“sleep6000 stuck.*\(unsynced copy\)”.*\/resume/.test(note) || /\(unsynced copy\)”. Open it with \/resume/.test(note)), "the copy is named and findable");
   await A.prompt("back on A");
   await sleep(2500);
-  assert.deepEqual(await userTexts(B), ["one", "took over", "back on A"]);
+  assert.deepEqual(await userTexts(B), ["one", "sleep6000 stuck", "took over", "back on A"]);
 });
 
 test("idle model/thinking changes never wedge synchronization", { ...opts, timeout: 90_000 }, async () => {

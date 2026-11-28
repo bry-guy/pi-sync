@@ -28,7 +28,7 @@ Image tags: `sha-<12-char commit>` for `main`, `branch-<name>-<12-char commit>` 
 | `PI_SYNC_LISTEN` | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | Address to listen on |
 | `PI_SYNC_DATA_DIR` | `.pi-sync-data` (image: `/data`) | Where conversations are stored |
 | `PI_SYNC_TOKEN` | unset | When set, sync requests need `Authorization: Bearer <token>`. `/v1/health` stays open |
-| `PI_SYNC_REMOTE_TOKEN` | unset | When set, enables the remote-control relay (`/v1/remote/*`). pi-web sends this token |
+| `PI_SYNC_REMOTE_TOKEN` | unset | When set, enables the relay (`/v1/remote/*`): remote control of unsynchronized sessions, and the live text of a synchronized conversation's running turn (watch-only: the relay refuses every command for it). pi-web sends this token; a device reads one conversation's text at `/v1/remote/watch/<id>` with `PI_SYNC_TOKEN` |
 | `PI_SYNC_RETENTION_DAYS` | `14` | Deletes conversations unused for this many days. `0` keeps them forever |
 
 `GET /v1/health` returns `buildId`, the commit the image was built from (`unknown` for a plain `go run`).

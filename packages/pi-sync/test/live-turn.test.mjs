@@ -45,7 +45,7 @@ const refuse = (status, code, details) => json(status, { error: { code, message:
 
 /** pi-syncd's lease, append and read rules for one conversation. */
 function fakeServer(id, entries) {
-  const s = { entries: [...entries], version: 1, etag: "e1", lease: null, appends: [], refused: [], released: 0, down: false, reads: 0, slowRead: 0 };
+  const s = { entries: [...entries], version: 1, etag: "e1", lease: null, appends: [], refused: [], released: 0, down: false, reads: 0, slowRead: 0, relay: { registered: [], events: [], removed: 0, watchers: [] } };
   s.write = (added) => {
     s.entries.push(...added);
     s.etag = `e${++s.version}`;
@@ -61,6 +61,18 @@ function fakeServer(id, entries) {
     }
     const token = init.headers?.["X-Pi-Sync-Lease"];
     const body = init.body ? JSON.parse(init.body) : {};
+    // pi-syncd's relay: a host registers, long-polls for commands and posts events; a watcher reads one session's events.
+    if (pathname === "/v1/remote/host/register") return s.relay.registered.push(body), json(200, { ok: true });
+    if (pathname === "/v1/remote/host/poll") return sleep(100).then(() => json(200, { commands: [] }));
+    if (pathname === "/v1/remote/host/events") return s.relay.events.push(...body.events), json(200, { ok: true });
+    if (pathname.startsWith("/v1/remote/host/sessions/")) return s.relay.removed++, json(200, { ok: true });
+    if (pathname === `/v1/remote/watch/${id}`) {
+      const watcher = { closed: false };
+      const stream = new ReadableStream({ start: (controller) => { watcher.send = (event) => controller.enqueue(new TextEncoder().encode(`event: session_event\ndata: ${JSON.stringify({ sessionId: id, event, watchOnly: true })}\n\n`)); } });
+      init.signal?.addEventListener("abort", () => { watcher.closed = true; });
+      s.relay.watchers.push(watcher);
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
     if (route === "GET /v1/sessions") {
       return json(200, { formatVersion: 1, sessions: [{ sessionId: id, title: "t", createdAt: T, headEntryId: s.entries.at(-1).id, etag: s.etag, leaseHolder: s.lease?.holder ?? null, leaseExpiresAt: null }] });
     }
@@ -331,4 +343,65 @@ test("a prompt typed while a catch-up re-opens the session is sent once it is do
   await until(() => host.sent.length > 0, "the prompt to be sent again");
   assert.deepEqual(host.sent, ["hi"]);
   assert.deepEqual(ids(host.entries), ["u1", "a1", "u2", "a2"]);
+});
+
+test("a synchronized turn publishes its text to the relay for watching only, and nothing is detached", async () => {
+  const { host, server, binding } = await device(first);
+  await host.boot();
+  assert.deepEqual(await host.emit("input", { text: "go" }), { action: "continue" });
+  host.idle = false;
+  await host.emit("agent_start", {});
+  await until(() => server.relay.registered.length === 1, "the turn to register with the relay");
+  assert.deepEqual(
+    [server.relay.registered[0].sessionId, server.relay.registered[0].watchOnly, server.relay.registered[0].device, server.relay.registered[0].streaming],
+    [host.id, true, "here", true],
+  );
+  await sleep(50); // the registration's answer
+  await host.step(msg("u2", "a1", "user", "go"));
+  await host.emit("message_start", { message: { role: "assistant" } });
+  await host.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "echo: " } });
+  await host.emit("message_update", { assistantMessageEvent: { type: "text_delta", delta: "go" } });
+  await host.emit("tool_execution_start", { toolCallId: "call-1", toolName: "bash", args: {} });
+  await host.emit("tool_execution_end", { toolCallId: "call-1", toolName: "bash" });
+  await host.step(msg("a2", "u2", "assistant", "echo: go"));
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  await until(() => server.relay.removed === 1, "the stream to end with the turn");
+  assert.deepEqual(server.relay.events.map((event) => event.type), ["message_start", "text_delta", "text_delta", "tool_start", "tool_end", "message_end", "turn_end"]);
+  assert.equal(server.relay.events[0].parentId, "u2", "a watcher can match the streamed message to the saved one");
+  assert.equal(server.relay.events.filter((event) => event.delta).map((event) => event.delta).join(""), "echo: go");
+
+  assert.deepEqual(host.entries.filter((entry) => entry.type === "custom").map((entry) => entry.customType), ["pi-sync-device"], "no remote-control or detach entry is written");
+  assert.equal((await binding()).state, "ready");
+  assert.equal(host.status, "sync: up to date");
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "u2", "c3", "a2"].filter((entryId) => server.entries.some((entry) => entry.id === entryId)));
+  assert.deepEqual(host.notes, []);
+});
+
+test("a device following a turn shows the text the other device is writing, across pulls, until the turn ends", async () => {
+  const { host, server } = await device(first);
+  server.lease = { holder: "there", token: "theirs" };
+  await host.boot();
+  await until(() => server.relay.watchers.length === 1, "the watcher to subscribe");
+  const [watcher] = server.relay.watchers;
+  const widget = () => (host.widgets["pi-sync-remote"] ?? []).join("\n");
+  watcher.send({ type: "message_start", role: "assistant" });
+  watcher.send({ type: "text_delta", delta: "first line\nsecond" });
+  watcher.send({ type: "text_delta", delta: " line" });
+  watcher.send({ type: "tool_start", name: "bash" });
+  await until(() => /Working on there…\nfirst line\nsecond line\n→ bash$/.test(widget()), `the live text (${widget()})`);
+
+  // A pulled step re-opens the session into a new extension instance; the text shown so far stays.
+  server.write([msg("u2", "a1", "user", "go")]);
+  await until(() => host.entries.some((entry) => entry.id === "u2"), "the pull");
+  await until(() => /second line\n→ bash$/.test(widget()), "the live text after the re-open");
+  assert.equal(server.relay.watchers.length, 1, "one subscription for the whole turn");
+  watcher.send({ type: "tool_end", name: "bash" });
+  watcher.send({ type: "message_start", role: "assistant" });
+  await until(() => /second line$/.test(widget()), "the finished message stays until the next has text");
+  watcher.send({ type: "text_delta", delta: "next" });
+  await until(() => /Working on there…\nnext$/.test(widget()), "the next message's text");
+
+  server.lease = null;
+  await until(() => host.widgets["pi-sync-remote"] === undefined && watcher.closed, "the widget and the subscription to end with the turn");
 });

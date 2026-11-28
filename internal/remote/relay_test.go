@@ -258,3 +258,86 @@ func TestRemoteSweepExpiresIdleHost(t *testing.T) {
 		t.Fatalf("expected expired host to be swept, got %+v", listed.Sessions)
 	}
 }
+
+func TestWatchOnlySessionRefusesCommandsAndStreamsToSyncToken(t *testing.T) {
+	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
+	register := func(id string, watchOnly bool) {
+		res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": id, "hostId": "h-" + id, "device": "laptop", "cwd": "/p", "streaming": true, "watchOnly": watchOnly})
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("register %s: %d", id, res.StatusCode)
+		}
+	}
+	register("w-1", true)
+	register("r-1", false)
+
+	// Subscribers are told which session is watch-only.
+	res := doReq(t, "GET", srv.URL+"/v1/remote/sessions", "ctrl-tok", nil)
+	var listed struct {
+		Sessions []SessionMeta `json:"sessions"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&listed)
+	res.Body.Close()
+	for _, s := range listed.Sessions {
+		if s.WatchOnly != (s.SessionID == "w-1") {
+			t.Fatalf("session %s watchOnly=%v", s.SessionID, s.WatchOnly)
+		}
+	}
+
+	// Every command is refused by the relay itself; nothing reaches the host.
+	for _, tc := range []struct{ method, action string }{
+		{"GET", "transcript"}, {"POST", "message"}, {"POST", "stop"}, {"POST", "close"}, {"POST", "thinking"}, {"POST", "model"}, {"POST", "extension-ui/q1"},
+	} {
+		res := doReq(t, tc.method, srv.URL+"/v1/remote/sessions/w-1/"+tc.action, "ctrl-tok", map[string]any{"text": "x"})
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s on a watch-only session: got %d, want 403", tc.method, tc.action, res.StatusCode)
+		}
+	}
+	res = doReq(t, "GET", srv.URL+"/v1/remote/host/poll?hostId=h-w-1&wait=1", "sync-tok", nil)
+	var polled struct {
+		Commands []Command `json:"commands"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&polled)
+	res.Body.Close()
+	if len(polled.Commands) != 0 {
+		t.Fatalf("watch-only host received commands: %+v", polled.Commands)
+	}
+
+	// The watch route takes the sync token, never the missing one, and carries only that session's events.
+	res = doReq(t, "GET", srv.URL+"/v1/remote/watch/w-1", "", nil)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("watch without a token: got %d, want 401", res.StatusCode)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/v1/remote/watch/w-1", nil)
+	req.Header.Set("Authorization", "Bearer sync-tok")
+	stream, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	reader := bufio.NewReader(stream.Body)
+	if line, _ := reader.ReadString('\n'); !strings.HasPrefix(line, ":") {
+		t.Fatalf("watch stream opened with %q", line)
+	}
+	for _, id := range []string{"r-1", "w-1"} {
+		res := doReq(t, "POST", srv.URL+"/v1/remote/host/events", "sync-tok", map[string]any{"hostId": "h-" + id, "sessionId": id, "events": []map[string]any{{"type": "text_delta", "delta": "from " + id}}})
+		res.Body.Close()
+	}
+	var data string
+	for data == "" {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(line, "data: ") {
+			data = line
+		}
+	}
+	if strings.Contains(data, "from r-1") || !strings.Contains(data, "from w-1") || !strings.Contains(data, `"watchOnly":true`) || !strings.Contains(data, `"device":"laptop"`) {
+		t.Fatalf("watch stream got %s", data)
+	}
+}

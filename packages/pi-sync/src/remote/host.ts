@@ -13,6 +13,8 @@ export interface RemoteSessionMeta {
   streaming: boolean;
   waitingDialog?: string;
   pendingQuestion?: unknown;
+  /** A synchronized conversation's turn, published for reading only: the relay refuses every command for it. */
+  watchOnly?: boolean;
 }
 
 export interface RemoteCommand {
@@ -106,6 +108,8 @@ export class RemoteHost {
   private seenMessageIds: string[] = [];
   private seenMessageSet = new Set<string>();
   private loopPromise?: Promise<void>;
+  // Batches go out one at a time, so text arrives in the order it was written.
+  private sending: Promise<void> = Promise.resolve();
 
   constructor(options: RemoteHostOptions) {
     this.hostId = options.hostId || randomUUID();
@@ -152,6 +156,11 @@ export class RemoteHost {
       }, this.flushMs);
       this.flushTimer.unref?.();
     }
+  }
+
+  /** Resolves once the events pushed so far were sent (or dropped). */
+  flush(): Promise<void> {
+    return this.flushEvents();
   }
 
   async stop(): Promise<void> {
@@ -313,23 +322,27 @@ export class RemoteHost {
     }
   }
 
-  private async flushEvents(): Promise<void> {
+  private flushEvents(): Promise<void> {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
     }
-    if (this.stopped || !this.registered || this.eventQueue.length === 0) return;
+    if (this.stopped || !this.registered || this.eventQueue.length === 0) return this.sending;
     const batch = this.eventQueue.splice(0, this.eventQueue.length);
-    try {
-      const res = await this.fetchImpl(`${this.baseUrl}/v1/remote/host/events`, {
-        method: "POST",
-        headers: this.headers(true),
-        body: JSON.stringify({ hostId: this.hostId, sessionId: this.sessionId, events: batch }),
-      });
-      if (res.status === 404) this.registered = false;
-    } catch {
-      // Transient drop: live events are ephemeral; transcript stays authoritative on reconnect.
-    }
+    this.sending = this.sending.then(async () => {
+      try {
+        const res = await this.fetchImpl(`${this.baseUrl}/v1/remote/host/events`, {
+          method: "POST",
+          headers: this.headers(true),
+          body: JSON.stringify({ hostId: this.hostId, sessionId: this.sessionId, events: batch }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (res.status === 404) this.registered = false;
+      } catch {
+        // Transient drop: live events are ephemeral; transcript stays authoritative on reconnect.
+      }
+    });
+    return this.sending;
   }
 
   private sleep(ms: number): Promise<void> {

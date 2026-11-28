@@ -64,6 +64,7 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const ENROLL_BATCH_BYTES = 8 * 1024 * 1024;
 // While another device runs a turn, poll faster so its reply arrives soon after it finishes.
 const REMOTE_POLL_MS = 3_000;
+const LIVE_LINES = 4;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 // Local-only entries of these types mean two devices really wrote the same conversation.
 // Other local-only entries (model changes, names, extension state) are carried onto the newer copy.
@@ -94,6 +95,63 @@ const { freshEnroll, keptSettings, instances } = shared;
 // A process that loaded an older pi-sync first has a `shared` without it.
 const replays = (shared.replays ??= new Map<string, Replay>());
 const REPLAY_FRESH_MS = 60_000;
+
+// The text another device is writing in its running turn, by conversation. A catch-up re-opens the session into a
+// new extension instance every few seconds, and the text shown so far must not start over with each one.
+type LiveView = { abort: AbortController; text: string; fresh: boolean; tool?: string };
+const liveViews = ((shared as { liveViews?: Map<string, LiveView> }).liveViews ??= new Map<string, LiveView>());
+const LIVE_TEXT_MAX = 4_000;
+
+/** Reads one conversation's watch-only event stream into a view. Nothing is replayed, and every failure is silent. */
+function watchLive(url: string, id: string): LiveView {
+  const existing = liveViews.get(id);
+  if (existing) return existing;
+  const view: LiveView = { abort: new AbortController(), text: "", fresh: false };
+  liveViews.set(id, view);
+  const token = process.env.PI_SYNC_TOKEN?.trim();
+  const apply = (event: { type?: string; delta?: string; name?: string } | undefined) => {
+    if (event?.type === "text_delta" && event.delta) {
+      // The finished message stays until the next one has text: the pull that brings it may be seconds away.
+      view.text = ((view.fresh ? "" : view.text) + event.delta).slice(-LIVE_TEXT_MAX);
+      view.fresh = false;
+    } else if (event?.type === "message_start") view.fresh = true;
+    else if (event?.type === "tool_start") view.tool = event.name || "tool";
+    else if (event?.type === "tool_end") view.tool = undefined;
+    else if (event?.type === "turn_start" || event?.type === "turn_end") Object.assign(view, { text: "", fresh: false, tool: undefined });
+  };
+  void (async () => {
+    while (!view.abort.signal.aborted) {
+      try {
+        const res = await fetch(`${url.replace(/\/+$/, "")}/v1/remote/watch/${encodeURIComponent(id)}`, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: view.abort.signal });
+        if (res.status === 404 || res.status === 401) return; // No relay on this server, or one from before this route.
+        const decoder = new TextDecoder();
+        let buffer = "";
+        if (res.ok && res.body) for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          const lines = (buffer + decoder.decode(chunk, { stream: true })).split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            if (!line.startsWith("data:")) continue;
+            try {
+              apply(JSON.parse(line.slice(5)).event);
+            } catch {
+              // Not an event.
+            }
+          }
+        }
+      } catch {
+        // Unreachable or cut off: the pulled steps still arrive; try again below.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000).unref?.());
+    }
+  })();
+  return view;
+}
+
+function stopLive(id: string | undefined) {
+  if (!id) return;
+  liveViews.get(id)?.abort.abort();
+  liveViews.delete(id);
+}
 
 /** A conversation on the server; `local` when this device already has a file for it. */
 export interface SyncedConversation { sessionId: string; title: string; project?: string; updatedAt: string; devices: { label: string; lastSeen: string }[]; local: boolean }
@@ -290,7 +348,7 @@ export default function syncExtension(pi: ExtensionAPI) {
   let currentSessionId: string | undefined;
   let lease: HeldLease | undefined;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  let remoteWork: { ctx: ExtensionContext; holder: string; timer: ReturnType<typeof setInterval> } | undefined;
+  let remoteWork: { ctx: ExtensionContext; holder: string; timer: ReturnType<typeof setInterval>; live?: string } | undefined;
   // The other device running this conversation's turn, as the last poll saw it.
   let watching: string | undefined;
   // Set while a catch-up that follows another device's turn re-opens the file.
@@ -311,11 +369,16 @@ export default function syncExtension(pi: ExtensionAPI) {
     }
   };
 
-  /** Shows a spinner above the editor while another device holds the lease; no holder hides it. */
-  const showRemoteWork = (ctx: ExtensionContext, holder?: string) => {
+  /**
+   * Shows a spinner above the editor while another device holds the lease, and under it the last lines of the text
+   * that device is writing (`from` names the conversation to watch); no holder hides it.
+   */
+  const showRemoteWork = (ctx: ExtensionContext, holder?: string, from?: SyncBinding) => {
     if (remoteWork && remoteWork.holder === holder && remoteWork.ctx === ctx) return;
     if (remoteWork) {
       clearInterval(remoteWork.timer);
+      // A catch-up's re-open hides the widget for a moment; the next instance goes on with the same text.
+      if (!followingReopen) stopLive(remoteWork.live);
       try {
         remoteWork.ctx.ui.setWidget("pi-sync-remote", undefined);
       } catch {
@@ -324,11 +387,16 @@ export default function syncExtension(pi: ExtensionAPI) {
       remoteWork = undefined;
     }
     if (!holder || !ctx.hasUI) return;
+    const view = from ? watchLive(from.serverUrl, from.canonicalSessionId) : undefined;
     let frame = 0;
     const render = () => {
       try {
         const theme = ctx.ui.theme;
-        ctx.ui.setWidget("pi-sync-remote", [`${theme.fg("accent", SPINNER_FRAMES[frame++ % SPINNER_FRAMES.length] ?? "")} ${theme.fg("muted", `Working on ${holder}…`)}`]);
+        // Pi pads a widget line by a column on each side and does not wrap it.
+        const width = Math.max(20, (process.stdout.columns || 80) - 4);
+        const text = (view?.text.trimEnd() ?? "").split("\n").flatMap((line) => line.match(new RegExp(`.{1,${width}}`, "gu")) ?? [""]).slice(-LIVE_LINES);
+        const lines = [...(view?.text.trim() ? text : []), ...(view?.tool ? [`→ ${view.tool}`.slice(0, width)] : [])];
+        ctx.ui.setWidget("pi-sync-remote", [`${theme.fg("accent", SPINNER_FRAMES[frame++ % SPINNER_FRAMES.length] ?? "")} ${theme.fg("muted", `Working on ${holder}…`)}`, ...lines.map((line) => theme.fg("muted", line))]);
       } catch {
         // A replaced session invalidates its context; the next poll owns the widget.
       }
@@ -336,7 +404,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     render();
     const timer = setInterval(render, 100);
     timer.unref?.();
-    remoteWork = { ctx, holder, timer };
+    remoteWork = { ctx, holder, timer, live: from?.canonicalSessionId };
   };
 
   // Desynced checkouts of this session's project, shown after the sync status.
@@ -1376,7 +1444,7 @@ export default function syncExtension(pi: ExtensionAPI) {
       }
       return { outcome: "busy", sessionId };
     }
-    showRemoteWork(ctx, metadata.leaseHolder ?? undefined);
+    showRemoteWork(ctx, metadata.leaseHolder ?? undefined, binding);
     if (metadata.leaseHolder) {
       setStatus(ctx, `sync: in use on ${metadata.leaseHolder}`);
       return { outcome: "busy", sessionId };
@@ -1420,7 +1488,7 @@ export default function syncExtension(pi: ExtensionAPI) {
       notify(ctx, "The sync server no longer has this conversation. Run /sync attach to upload this copy again.", "warning");
       return;
     }
-    showRemoteWork(ctx, metadata.leaseHolder ?? undefined);
+    showRemoteWork(ctx, metadata.leaseHolder ?? undefined, binding);
     // Another process on this device (a background run) writes the very file this copy reads: nothing to pull.
     watching = metadata.leaseHolder && metadata.leaseHolder !== deviceLabel ? metadata.leaseHolder : undefined;
     if (metadata.leaseHolder) {
@@ -1812,6 +1880,25 @@ export default function syncExtension(pi: ExtensionAPI) {
   const ALL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
   let remoteHost: RemoteHost | undefined;
+  // A synchronized turn's live events, published for watching only: nothing is detached, no command is accepted.
+  let liveHost: RemoteHost | undefined;
+  const watchOnly = () => ({ status: 403, body: { error: "watch_only", message: "This conversation can be watched here, not controlled." } });
+  /** Starts with a synchronized turn; never awaited, and silent when the server has no relay. */
+  const startLiveHost = (ctx: ExtensionContext) => {
+    if (liveHost || remoteHost || !lease) return;
+    liveHost = new RemoteHost({
+      baseUrl: lease.binding.serverUrl,
+      token: process.env.PI_SYNC_TOKEN?.trim() || undefined,
+      meta: { sessionId: lease.binding.canonicalSessionId, device: deviceLabel, cwd: ctx.cwd, streaming: true, watchOnly: true },
+      handlers: { onTranscript: watchOnly, onMessage: watchOnly, onStop: watchOnly, onAnswerQuestion: watchOnly },
+    });
+    liveHost.start();
+  };
+  const stopLiveHost = () => {
+    const host = liveHost;
+    liveHost = undefined;
+    if (host) void host.flush().then(() => host.stop()).catch(() => undefined);
+  };
   let remoteCtx: ExtensionContext | undefined;
   let pendingQuestion: { toolCallId: string; questions: unknown[] } | undefined;
   let waitingDialog: string | undefined;
@@ -2256,12 +2343,14 @@ export default function syncExtension(pi: ExtensionAPI) {
       binding = { ...binding, materializedFile: file };
       await store.set(binding);
     }
+    // The turn this device was following ended while the file re-opened.
+    if (!kept?.holder) stopLive(binding.canonicalSessionId);
     setStatus(ctx, binding.state === "setup_required" ? "sync: server copy missing (/sync attach)" : kept?.holder ? `sync: in use on ${kept.holder}` : "sync: on");
     startPoll(ctx);
     // A prompt typed while a catch-up re-opened this session.
     if (Date.now() - (replays.get(currentSessionId)?.at ?? 0) < REPLAY_FRESH_MS) dispatchRefresh();
     // Re-opened while following another device's turn: its status and spinner stay, and code waits for its last step.
-    if (kept?.holder) showRemoteWork(ctx, kept.holder);
+    if (kept?.holder) showRemoteWork(ctx, kept.holder, binding);
     else if (event.reason === "startup" || event.reason === "resume") void arriveCode(ctx);
   });
 
@@ -2388,7 +2477,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     if (remoteHost) {
       remoteHost.updateMeta(remoteStatePatch(ctx, { streaming: true }));
       remoteHost.pushEvent({ type: "turn_start" });
-    }
+    } else startLiveHost(ctx);
     const project = projectOf(ctx.cwd);
     turnRoot = project?.root;
     if (!project) return;
@@ -2416,30 +2505,35 @@ export default function syncExtension(pi: ExtensionAPI) {
     return { systemPrompt: `${event.systemPrompt}\n\n${locationPrompt({ device: deviceLabel, previous, cwd: ctx.cwd, platform: process.platform, workspace: lease.binding.workspace })}` };
   });
 
-  pi.on("message_start", async (event) => {
-    if (!remoteHost) return;
+  pi.on("message_start", async (event, ctx) => {
+    const host = remoteHost ?? liveHost;
+    if (!host) return;
     const role = (event as { message?: { role?: string } }).message?.role;
-    if (role === "assistant") remoteHost.pushEvent({ type: "message_start", role: "assistant" });
+    // parentId: the entry this message will follow, so a watcher can tell the streamed text from the saved message.
+    if (role === "assistant") host.pushEvent({ type: "message_start", role: "assistant", parentId: ctx.sessionManager.getLeafId?.() ?? null });
   });
 
   pi.on("message_update", async (event) => {
-    if (!remoteHost) return;
+    const host = remoteHost ?? liveHost;
+    if (!host) return;
     const e = (event as { assistantMessageEvent?: { type?: string; delta?: string } }).assistantMessageEvent;
-    if (e?.type === "text_delta" && e.delta) remoteHost.pushEvent({ type: "text_delta", delta: e.delta });
-    else if (e?.type === "thinking_delta" && e.delta) remoteHost.pushEvent({ type: "thinking_delta", delta: e.delta });
+    if (e?.type === "text_delta" && e.delta) host.pushEvent({ type: "text_delta", delta: e.delta });
+    else if (e?.type === "thinking_delta" && e.delta) host.pushEvent({ type: "thinking_delta", delta: e.delta });
   });
 
   pi.on("message_end", async (event, ctx) => {
     uploadDuringTurn(ctx);
-    if (!remoteHost) return;
+    const host = remoteHost ?? liveHost;
+    if (!host) return;
     const role = (event as { message?: { role?: string } }).message?.role;
-    if (role === "assistant") remoteHost.pushEvent({ type: "message_end", role: "assistant" });
+    if (role === "assistant") host.pushEvent({ type: "message_end", role: "assistant" });
   });
 
   pi.on("tool_execution_start", async (event) => {
-    if (!remoteHost) return;
+    const host = remoteHost ?? liveHost;
+    if (!host) return;
     const e = event as { toolCallId?: string; toolName?: string; args?: unknown };
-    remoteHost.pushEvent({ type: "tool_start", toolId: e.toolCallId, name: e.toolName, args: e.args });
+    host.pushEvent({ type: "tool_start", toolId: e.toolCallId, name: e.toolName, args: e.args });
   });
 
   pi.on("ui_prompt_start", async (event) => {
@@ -2520,10 +2614,8 @@ export default function syncExtension(pi: ExtensionAPI) {
   };
 
   pi.on("tool_execution_end", async (event, ctx) => {
-    if (remoteHost) {
-      const e = event as { toolCallId?: string; toolName?: string; isError?: boolean; result?: unknown };
-      remoteHost.pushEvent({ type: "tool_end", toolId: e.toolCallId, name: e.toolName, ok: !e.isError, result: e.result });
-    }
+    const e = event as { toolCallId?: string; toolName?: string; isError?: boolean; result?: unknown };
+    (remoteHost ?? liveHost)?.pushEvent({ type: "tool_end", toolId: e.toolCallId, name: e.toolName, ok: !e.isError, result: e.result });
     // Not awaited: sharing must never slow the agent down.
     void shareDuringTurn(ctx).catch(() => undefined);
     uploadDuringTurn(ctx);
@@ -2537,6 +2629,8 @@ export default function syncExtension(pi: ExtensionAPI) {
       remoteHost.pushEvent({ type: "session_meta", ...patch });
       remoteHost.pushEvent({ type: "turn_end", ok: true });
     }
+    liveHost?.pushEvent({ type: "turn_end", ok: true });
+    stopLiveHost();
     await finishTurn(ctx);
     await autoEnroll(ctx).catch(() => undefined);
   });
@@ -2568,12 +2662,14 @@ export default function syncExtension(pi: ExtensionAPI) {
   pi.on("session_compact_failed", async (_event, ctx) => finishTurn(ctx));
 
   pi.on("session_before_switch", async (_event, ctx) => {
+    stopLiveHost();
     await stopRemoteHost(ctx);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
     forgetInstance();
     endProjectTurn();
+    stopLiveHost();
     await stopRemoteHost(ctx);
     stopPoll();
     await finishTurn(ctx);

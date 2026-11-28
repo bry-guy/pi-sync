@@ -78,7 +78,18 @@ Once a conversation is shared, synchronization runs in the background:
   editor rather than lost. If the other device is asleep or stuck mid-turn,
   you can confirm a take-over; whatever that device was still writing is kept
   there as a separate copy.
-- An idle device follows remote turns automatically.
+- The conversation is uploaded when a turn ends, and while it runs: each
+  finished step (a message, a tool call and its result) goes up within about
+  15 seconds, under the same lease. A step upload that fails is skipped
+  silently; the upload at the end of the turn covers it.
+- An idle device follows remote turns automatically, including one that is
+  still running: it shows the steps uploaded so far, with “in use on
+  <device>” in the status line, and takes prompts again once that turn is
+  done. Code arrives after the turn, not during it.
+- If the running device dies mid-turn, the shared copy can stop on a tool
+  call with no result. Taking the conversation over from there is safe: pi
+  answers such a call with a “No result provided” error result when it next
+  talks to the model.
 - If you type on a device that is behind, it catches up first and then sends
   your prompt.
 - Idle local changes are carried onto the newer copy and uploaded. These

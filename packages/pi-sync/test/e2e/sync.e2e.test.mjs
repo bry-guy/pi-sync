@@ -305,12 +305,14 @@ test("manual compaction syncs like a turn", { ...opts, timeout: 90_000 }, async 
   if (process.env.PI_SYNC_E2E_VERBOSE) console.log("compact", JSON.stringify(compacted));
   // If A was behind, the attempt is cancelled, A catches up, and compaction reruns by itself.
   if (!compacted.success) assert.ok(A.notes.some((note) => /then compacting/.test(note)), JSON.stringify(compacted));
-  await sleep(4000);
-  const aEntries = (await A.cmd({ type: "get_entries" })).data.entries;
-  const at = (predicate) => aEntries.findIndex(predicate);
-  assert.ok(at((entry) => entry.type === "compaction") > at((entry) => JSON.stringify(entry.message?.content ?? "").includes("two")), "A compacted after catching up with B's turn");
-  const entries = (await B.cmd({ type: "get_entries" })).data.entries;
-  assert.ok(entries.some((entry) => entry.type === "compaction"), "B received the compaction");
+  const hasCompactionAfterTwo = async () => {
+    const aEntries = (await A.cmd({ type: "get_entries" })).data.entries;
+    const at = (predicate) => aEntries.findIndex(predicate);
+    return at((entry) => entry.type === "compaction") > at((entry) => JSON.stringify(entry.message?.content ?? "").includes("two"));
+  };
+  assert.equal(await eventually(hasCompactionAfterTwo, true), true, "A compacted after catching up with B's turn");
+  const bHasCompaction = async () => (await B.cmd({ type: "get_entries" })).data.entries.some((entry) => entry.type === "compaction");
+  assert.equal(await eventually(bHasCompaction, true), true, "B received the compaction");
   await B.prompt("three");
   assert.equal((await userTexts(B)).at(-1), "three");
 });
@@ -891,14 +893,11 @@ test("automatic compaction during a turn syncs like the turn", { ...opts, timeou
   await sleep(300);
   // The fake model reports 19000 prompt tokens, crossing A's threshold, so Pi compacts after this turn.
   await A.prompt("two usage19000");
-  await sleep(4000);
-  const aEntries = (await A.cmd({ type: "get_entries" })).data.entries;
-  assert.ok(aEntries.some((entry) => entry.type === "compaction"), "A compacted automatically");
-  const bEntries = (await B.cmd({ type: "get_entries" })).data.entries;
-  assert.ok(bEntries.some((entry) => entry.type === "compaction"), "B received the automatic compaction");
+  const hasCompaction = (pi) => async () => (await pi.cmd({ type: "get_entries" })).data.entries.some((entry) => entry.type === "compaction");
+  assert.equal(await eventually(hasCompaction(A), true), true, "A compacted automatically");
+  assert.equal(await eventually(hasCompaction(B), true), true, "B received the automatic compaction");
   await B.prompt("three");
-  await sleep(2500);
-  assert.equal((await userTexts(A)).at(-1), "three");
+  assert.equal(await eventually(async () => (await userTexts(A)).at(-1), "three"), "three");
   assert.equal(sessionFiles("A").length, 1, "no spurious copy");
 });
 

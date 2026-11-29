@@ -105,7 +105,7 @@ function fakeServer(id, entries) {
 /** As much of a Pi host as the extension uses. Like Pi, re-opening a session loads the file into a new extension instance. */
 class Host {
   constructor(id, file) {
-    Object.assign(this, { id, file, entries: [], notes: [], statusLog: [], widgets: {}, editor: "", idle: true, thinking: false, opened: 0, sent: [], navigated: [], handlers: new Map(), commands: new Map() });
+    Object.assign(this, { id, file, entries: [], notes: [], statusLog: [], widgets: {}, editor: "", idle: true, thinking: false, opened: 0, sent: [], compacted: [], navigated: [], handlers: new Map(), commands: new Map() });
     hosts.push(this);
   }
   get status() {
@@ -173,6 +173,7 @@ class Host {
       isIdle: () => host.idle,
       hasPendingMessages: () => false,
       waitForIdle: async () => {},
+      compact: (options) => { host.compacted.push(options); },
       navigateTree: async (entryId) => void host.navigated.push(entryId),
       switchSession: async (_target, options) => {
         await host.emit("session_shutdown", { reason: "resume" });
@@ -330,5 +331,19 @@ test("a prompt typed while a catch-up re-opens the session is sent once it is do
   assert.equal(server.lease, null, "the prompt waits instead of running in the session about to be replaced");
   await until(() => host.sent.length > 0, "the prompt to be sent again");
   assert.deepEqual(host.sent, ["hi"]);
+  assert.deepEqual(ids(host.entries), ["u1", "a1", "u2", "a2"]);
+});
+
+test("a manual compaction started while a catch-up re-opens the session runs once it is done", async () => {
+  const { host, server } = await device(first);
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", "echo: go")]);
+  server.slowRead = 300;
+  await host.boot();
+
+  await until(() => server.reads === 1, "the catch-up to start");
+  assert.deepEqual(await host.emit("session_before_compact", { reason: "manual", customInstructions: "keep it short" }), { cancel: true });
+  assert.equal(server.lease, null, "compaction waits instead of racing the session about to be replaced");
+  await until(() => host.compacted.length > 0, "the compaction to rerun after the catch-up");
+  assert.deepEqual(host.compacted, [{ customInstructions: "keep it short" }]);
   assert.deepEqual(ids(host.entries), ["u1", "a1", "u2", "a2"]);
 });

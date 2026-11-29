@@ -2545,9 +2545,22 @@ export default function syncExtension(pi: ExtensionAPI) {
   // Inside a turn (threshold or overflow while the lease is held) it is part of that turn's upload.
   pi.on("session_before_compact", async (event, ctx) => {
     if (lease || !currentSessionId) return;
-    const binding = await bindingFor(currentSessionId);
-    if (!binding) return;
-    const reserved = await exclusive(() => acquire(ctx, binding));
+    const sessionId = currentSessionId;
+    // A catch-up is about to re-open this session: compact the re-opened one instead of racing the switch.
+    if (refreshing) {
+      if (event.reason === "manual") {
+        replays.set(sessionId, { at: Date.now(), text: "", compact: { customInstructions: event.customInstructions } });
+        notify(ctx, "Catching up with changes from another device, then compacting…", "info");
+      }
+      return { cancel: true as const };
+    }
+    const initial = await bindingFor(sessionId);
+    if (!initial) return;
+    const outcome = await exclusive(async () => {
+      const binding = (await bindingFor(sessionId)) ?? initial;
+      return { binding, reserved: await acquire(ctx, binding) };
+    });
+    const { binding, reserved } = outcome;
     if (!reserved.ok) {
       notify(ctx, reserved.message, "warning");
       return { cancel: true as const };
@@ -2556,7 +2569,7 @@ export default function syncExtension(pi: ExtensionAPI) {
       await release(binding, reserved.acquired.lease.token);
       // Catch up, then compact the current conversation; automatic compaction simply re-triggers later.
       if (event.reason === "manual") {
-        replays.set(currentSessionId, { at: Date.now(), text: "", compact: { customInstructions: event.customInstructions } });
+        replays.set(sessionId, { at: Date.now(), text: "", compact: { customInstructions: event.customInstructions } });
         notify(ctx, "Catching up with changes from another device, then compacting…", "info");
       }
       dispatchRefresh();

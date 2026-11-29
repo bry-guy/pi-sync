@@ -74,6 +74,11 @@ export async function noteCheckoutsNoticed(repo: string): Promise<void> {
   await git(repo, ["config", "--local", "pi-sync.checkoutsNoticed", "true"]);
 }
 
+/** The remote refused this machine's account, so the repository's project checkouts do not sync here. */
+export async function remoteDenied(repo: string): Promise<boolean> {
+  return (await out(repo, ["config", "--local", "--get", REMOTE_DENIED_CONFIG_KEY])) === "true";
+}
+
 export async function setShareSetting(cwd: string, enabled: boolean): Promise<void> {
   await git(cwd, ["config", "--local", SHARE_CONFIG_KEY, String(enabled)]);
   if (enabled) await git(cwd, ["config", "--local", "--unset", REMOTE_DENIED_CONFIG_KEY]);

@@ -33,6 +33,7 @@ import {
   shareSetting,
   checkoutsNoticed,
   noteCheckoutsNoticed,
+  remoteDenied,
   OFFLINE_GIT,
   type Snapshot,
   type WorkspacePointer,
@@ -875,7 +876,8 @@ export default function syncExtension(pi: ExtensionAPI) {
         },
       });
       if (options.failId) {
-        if (results.some((item) => item.result === "failed")) idleFailed(options.failId);
+        // Offline is not a failure to back off from (the footer already says offline); timeouts and errors are.
+        if (results.some((item) => item.result === "failed" && !OFFLINE_GIT.test(item.message ?? ""))) idleFailed(options.failId);
         else if (results.some((item) => item.result !== "unchanged")) idleFailures.delete(options.failId);
       }
       const firstShares: string[] = [];
@@ -1092,8 +1094,11 @@ export default function syncExtension(pi: ExtensionAPI) {
     if ((projectTurns.get(project.root) ?? 0) > 0) notify(ctx, "A turn is running in this project; checkouts change after it ends.", "info");
     await arriveProjectCode(ctx, project, { force: true });
     const open = await projectDesyncs(project);
+    const denied: string[] = [];
+    for (const repo of projectRepos(project)) if (await remoteDenied(repo)) denied.push(repo.slice(repo.lastIndexOf("/") + 1));
+    if (denied.length) notify(ctx, `Not syncing ${denied.join(", ")}: the remote refuses this account. /sync code on tries again.`, "info");
     if (!open.length) {
-      notify(ctx, "Every checkout in this project is in sync.", "info");
+      if (!denied.length) notify(ctx, "Every checkout in this project is in sync.", "info");
       return;
     }
     for (const item of open) {

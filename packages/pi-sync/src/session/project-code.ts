@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { git, oversized, remoteName, treeOf, workingTree } from "./code.js";
+import { DENIED_GIT, OFFLINE_GIT, REMOTE_DENIED_CONFIG_KEY, git, oversized, remoteDenied, remoteName, treeOf, workingTree } from "./code.js";
 
 /**
  * Checkout sync for pi projects.
@@ -107,13 +107,14 @@ const out = async (cwd: string, args: string[]) => {
   const result = await git(cwd, args);
   return result.code === 0 ? result.stdout.trim() : undefined;
 };
-// git's own last line is often a fragment ("and the repository exists."), so name the common causes plainly.
+// git's own last line is often a fragment ("and the repository exists."), so prefer its last fatal or error line.
 const lastLine = (text: string) => {
-  if (/Permission denied|correct access rights|Repository not found|access denied|denied to|returned error: 403/i.test(text))
-    return "no permission to push to this repo's remote (use /sync code to stop syncing it)";
   const lines = text.trim().split("\n");
   return [...lines].reverse().find((l) => /^(fatal|error):/.test(l)) ?? lines.at(-1) ?? "";
 };
+/** Why a remote call failed: the remote refuses this account, it is unreachable for now, or something else. */
+const failureOf = (stderr: string) =>
+  DENIED_GIT.test(stderr) ? "denied" : OFFLINE_GIT.test(stderr) || /timed out after/.test(stderr) ? "transient" : "other";
 const isAncestor = async (cwd: string, older: string, newer: string) => older === newer || (await git(cwd, ["merge-base", "--is-ancestor", older, newer])).code === 0;
 
 const refsUnder = async (repo: string, prefix: string) => new Map(
@@ -159,6 +160,8 @@ export type SyncResult = {
   device?: string;
   result: "unchanged" | "shared" | "applied" | "created" | "removed" | "desynced" | "stopped" | "failed";
   message?: string;
+  /** A failure that clears on its own (offline, a timeout, a busy checkout): callers stay quiet unless it persists. */
+  transient?: boolean;
 };
 
 export interface SyncOptions {
@@ -172,13 +175,14 @@ export interface SyncOptions {
   apply: boolean;
 }
 
-interface Ctx { project: Project; repo: string; name: string; remote: string; device: string }
+interface Ctx { project: Project; repo: string; name: string; remote: string; device: string; denied?: boolean }
 
 /** Syncs every checkout of every allowed repository in the project. */
 export async function syncProject(project: Project, options: SyncOptions): Promise<SyncResult[]> {
   const results: SyncResult[] = [];
   for (const repo of projectRepos(project)) {
     if (!(await options.allowed(repo))) continue;
+    if (await remoteDenied(repo)) continue;
     const name = basename(repo);
     const remote = await remoteName(repo);
     if (!remote) continue;
@@ -191,7 +195,15 @@ export async function syncProject(project: Project, options: SyncOptions): Promi
     if (options.fetch) {
       const failed = await fetchTheirs(ctx);
       if (failed) {
-        results.push({ repo: name, key: "", checkout: repo, result: "failed", message: `${name}: ${failed}` });
+        const kind = failureOf(failed);
+        if (kind === "denied") {
+          results.push(await denied(ctx, "read"));
+          continue;
+        }
+        results.push({ repo: name, key: "", checkout: repo, result: "failed", message: `${name}: ${lastLine(failed)}`, ...(kind === "transient" ? { transient: true } : {}) });
+        // shortcut: an unreachable remote ends the pass, since a project's remotes nearly always share one host and
+        // SSH agent (each retry would wait or prompt again); revisit if projects mix hosts.
+        if (kind === "transient") break;
         continue;
       }
     }
@@ -202,22 +214,30 @@ export async function syncProject(project: Project, options: SyncOptions): Promi
     for (const key of keys) {
       if (here.get(key)?.missing) continue;
       results.push(await syncCheckout(ctx, key, here.get(key)?.path, options.apply));
+      if (ctx.denied) break;
     }
   }
   return results;
 }
 
-/** Fetches every changed remote state into the theirs refs, dropping ones the remote no longer has. */
+/** The remote refused this account: stop syncing the repository's checkouts here, rather than fail on every pass. */
+async function denied(ctx: Ctx, what: "read" | "push to"): Promise<SyncResult> {
+  ctx.denied = true;
+  await git(ctx.repo, ["config", "--local", REMOTE_DENIED_CONFIG_KEY, "true"]);
+  return { repo: ctx.name, key: "", checkout: ctx.repo, result: "stopped", message: `${ctx.name}: this account can't ${what} its remote, so its checkouts no longer sync from this machine (/sync code on to try again).` };
+}
+
+/** Fetches every changed remote state into the theirs refs, dropping ones the remote no longer has; git's stderr on failure. */
 async function fetchTheirs(ctx: Ctx): Promise<string | undefined> {
   const prefix = `refs/pi-checkouts/${ctx.project.id}/`;
   const listed = await git(ctx.repo, ["ls-remote", ctx.remote, `${prefix}*`], { timeoutMs: 30_000 });
-  if (listed.code !== 0) return lastLine(listed.stderr) || "could not reach the remote";
+  if (listed.code !== 0) return listed.stderr.trim() || "could not reach the remote";
   const remote = new Map(listed.stdout.split("\n").map((line) => line.split("\t")).filter(([sha, ref]) => sha && ref?.startsWith(prefix)).map(([sha, ref]) => [ref!.slice(prefix.length).trim(), sha!.trim()] as const).filter(([key]) => validKey(key)));
   const local = await refsUnder(ctx.repo, `refs/pi-checkouts-theirs/${ctx.project.id}/`);
   const wanted = [...remote].filter(([key, sha]) => local.get(key) !== sha).map(([key]) => `+${knownRef(ctx.project, key)}:${theirsRef(ctx.project, key)}`);
   if (wanted.length) {
     const fetched = await git(ctx.repo, ["fetch", "--no-tags", "--quiet", ctx.remote, ...wanted], { timeoutMs: 120_000 });
-    if (fetched.code !== 0) return lastLine(fetched.stderr) || "could not fetch";
+    if (fetched.code !== 0) return fetched.stderr.trim() || "could not fetch";
   }
   for (const key of local.keys()) if (!remote.has(key)) await git(ctx.repo, ["update-ref", "-d", theirsRef(ctx.project, key)]);
   return undefined;
@@ -238,14 +258,14 @@ async function syncCheckout(ctx: Ctx, key: string, path: string | undefined, app
   const base: SyncResult = { repo: ctx.name, key, checkout: path ?? pathOf(project, repo, key), result: "unchanged" };
   if ((await out(repo, ["config", "--local", "--get", configKey(project, key, "stopped")])) === "true") return { ...base, result: "stopped" };
   const current = path ? await stateOf(path) : undefined;
-  if (path && !current) return { ...base, result: "failed", message: `${ctx.name} ${key}: could not read the checkout.` };
+  if (path && !current) return { ...base, result: "failed", transient: true, message: `${ctx.name} ${key}: could not read the checkout.` };
   let K = await refOf(repo, knownRef(project, key));
   let T = await refOf(repo, theirsRef(project, key));
   if (K && !T && !retried) {
     // A listing taken before another pi process pushed this key can drop its theirs ref, so ask the remote itself.
     const gone = await refreshTheirs(ctx, key);
     T = await refOf(repo, theirsRef(project, key));
-    if (!T && !gone) return { ...base, result: "failed", message: `${labelOf(ctx, key)}: could not check its state on the remote.` };
+    if (!T && !gone) return { ...base, result: "failed", transient: true, message: `${labelOf(ctx, key)}: could not check its state on the remote.` };
     if (!T) {
       // The shared state is gone from the remote (cleared by hand, or never pushed): start over from this checkout.
       await git(repo, ["update-ref", "-d", knownRef(project, key)]);
@@ -258,10 +278,11 @@ async function syncCheckout(ctx: Ctx, key: string, path: string | undefined, app
   const from = theirs?.device ?? "another machine";
   const changedHere = !same(current, known);
   const movedThere = !!T && T !== K;
-  const r = async (result: SyncResult["result"], message?: string): Promise<SyncResult> => {
+  const r = async (result: SyncResult["result"], message?: string, transient = false): Promise<SyncResult> => {
     await cacheDesync(ctx, key, result === "desynced" ? message : undefined);
-    return { ...base, branch: current?.branch ?? theirs?.branch, ...(theirs?.device ? { device: theirs.device } : {}), result, ...(message ? { message } : {}) };
+    return { ...base, branch: current?.branch ?? theirs?.branch, ...(theirs?.device ? { device: theirs.device } : {}), result, ...(message ? { message } : {}), ...(transient ? { transient } : {}) };
   };
+  const shareFailed = (pushed: string) => r("failed", `${label}: ${pushed.slice(7)}`, failureOf(pushed) === "transient");
 
   if (!changedHere && !movedThere) return r("unchanged");
   if (!movedThere) {
@@ -271,7 +292,8 @@ async function syncCheckout(ctx: Ctx, key: string, path: string | undefined, app
       await refreshTheirs(ctx, key);
       return syncCheckout(ctx, key, path, apply, true);
     }
-    return pushed === "rejected" ? r("unchanged") : pushed.startsWith("failed") ? r("failed", `${label}: ${pushed.slice(7)}`) : r("shared");
+    if (pushed === "denied") return denied(ctx, "push to");
+    return pushed === "rejected" ? r("unchanged") : pushed.startsWith("failed") ? shareFailed(pushed) : r("shared");
   }
   if (same(current, theirs)) {
     await agree(ctx, key, T!);
@@ -290,7 +312,8 @@ async function syncCheckout(ctx: Ctx, key: string, path: string | undefined, app
     }
     if (theirs.clean && (await isAncestor(repo, theirs.base, current.head))) {
       const pushed = await share(ctx, key, current, [T!], T);
-      return pushed === "shared" ? r("shared") : pushed === "rejected" ? r("unchanged") : r("failed", `${label}: ${pushed.slice(7)}`);
+      if (pushed === "denied") return denied(ctx, "push to");
+      return pushed === "shared" ? r("shared") : pushed === "rejected" ? r("unchanged") : shareFailed(pushed);
     }
   }
   const why = !current ? `removed here, but ${from} changed it since`
@@ -314,7 +337,7 @@ async function agree(ctx: Ctx, key: string, sha: string, pushed = false) {
 
 /**
  * Pushes this checkout's state (or its removal) on top of `parents`, only if the remote still holds `lease`.
- * Returns "shared", "rejected" (the remote moved on) or "failed: <reason>".
+ * Returns "shared", "rejected" (the remote moved on), "denied" (the remote refuses this account) or "failed: <reason>".
  */
 async function share(ctx: Ctx, key: string, state: State | undefined, parents: string[], lease: string | undefined): Promise<string> {
   let commit: string | undefined;
@@ -332,7 +355,10 @@ async function share(ctx: Ctx, key: string, state: State | undefined, parents: s
   if (!commit) return "failed: could not record the state";
   const ref = knownRef(ctx.project, key);
   const pushed = await git(ctx.repo, ["push", "--no-verify", `--force-with-lease=${ref}:${lease ?? ""}`, ctx.remote, `${commit}:${ref}`], { timeoutMs: 60_000 });
-  if (pushed.code !== 0) return /stale info|rejected/.test(pushed.stderr) ? "rejected" : `failed: ${lastLine(pushed.stderr)}`;
+  if (pushed.code !== 0) {
+    if (DENIED_GIT.test(pushed.stderr)) return "denied";
+    return /stale info|rejected/.test(pushed.stderr) ? "rejected" : `failed: ${lastLine(pushed.stderr)}`;
+  }
   await agree(ctx, key, commit, true);
   return "shared";
 }
@@ -503,6 +529,7 @@ export async function resolveCheckout(project: Project, repoName: string, key: s
   const pushed = await share(ctx, key, current, [T], T);
   if (pushed === "rejected") await refreshTheirs(ctx, key);
   if (pushed === "rejected") return done("desynced", `${label}: ${theirs.device ?? "another machine"} changed it again just now; /sync code to choose again.`);
+  if (pushed === "denied") return denied(ctx, "push to");
   if (pushed !== "shared") return done("failed", `${label}: ${pushed.slice(7)}`);
   return done("shared", `${label}: your version replaces ${theirs.device ?? "the other machine"}'s; other machines follow it.`);
 }

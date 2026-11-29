@@ -18,6 +18,12 @@ import { deriveWorkspacePointer, isProjectsStateRepo, repositoryIdentity } from 
  */
 
 export const SHARE_CONFIG_KEY = "pi-sync.shareWorkingTree";
+/** Set when the remote refused this machine (no access): its project checkouts stop syncing until /sync code on. */
+export const REMOTE_DENIED_CONFIG_KEY = "pi-sync.remoteDenied";
+/** git stderr for an unreachable remote (offline, or just woken from sleep). */
+export const OFFLINE_GIT = /could not resolve host|network is unreachable|connection (refused|timed out|reset)|operation timed out|no route to host|temporary failure in name resolution|could not read from remote|unable to access/i;
+/** git stderr for a remote that refuses this account. Test it before OFFLINE_GIT, which matches the same tails. */
+export const DENIED_GIT = /Permission to \S+ denied to|returned error: 403|Repository not found/i;
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
@@ -60,8 +66,22 @@ export async function shareSetting(cwd: string): Promise<boolean | undefined> {
   return value === undefined ? undefined : value === "true";
 }
 
+/** The user was told (once per machine) that this repository's checkouts sync through its remote. */
+export async function checkoutsNoticed(repo: string): Promise<boolean> {
+  return (await out(repo, ["config", "--local", "--get", "pi-sync.checkoutsNoticed"])) === "true";
+}
+export async function noteCheckoutsNoticed(repo: string): Promise<void> {
+  await git(repo, ["config", "--local", "pi-sync.checkoutsNoticed", "true"]);
+}
+
+/** The remote refused this machine's account, so the repository's project checkouts do not sync here. */
+export async function remoteDenied(repo: string): Promise<boolean> {
+  return (await out(repo, ["config", "--local", "--get", REMOTE_DENIED_CONFIG_KEY])) === "true";
+}
+
 export async function setShareSetting(cwd: string, enabled: boolean): Promise<void> {
   await git(cwd, ["config", "--local", SHARE_CONFIG_KEY, String(enabled)]);
+  if (enabled) await git(cwd, ["config", "--local", "--unset", REMOTE_DENIED_CONFIG_KEY]);
 }
 
 /** True when the working tree has changes (including untracked, non-ignored files) or HEAD is not pushed. */

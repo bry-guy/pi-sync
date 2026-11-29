@@ -31,6 +31,10 @@ import {
   pushSnapshot,
   setShareSetting,
   shareSetting,
+  checkoutsNoticed,
+  noteCheckoutsNoticed,
+  remoteDenied,
+  OFFLINE_GIT,
   type Snapshot,
   type WorkspacePointer,
   appendSessionFile,
@@ -872,20 +876,31 @@ export default function syncExtension(pi: ExtensionAPI) {
         },
       });
       if (options.failId) {
-        if (results.some((item) => item.result === "failed")) idleFailed(options.failId);
+        // Offline is not a failure to back off from (the footer already says offline); timeouts and errors are.
+        if (results.some((item) => item.result === "failed" && !OFFLINE_GIT.test(item.message ?? ""))) idleFailed(options.failId);
         else if (results.some((item) => item.result !== "unchanged")) idleFailures.delete(options.failId);
       }
-      const firstShares = [...new Set(results.filter((item) => item.result === "shared" && !autoShareNoticed.has(`project:${item.repo}`)).map((item) => item.repo))];
-      if (firstShares.length && config.code === "auto") {
-        for (const repo of firstShares) autoShareNoticed.add(`project:${repo}`);
+      const firstShares: string[] = [];
+      for (const repo of new Set(results.filter((item) => item.result === "shared").map((item) => item.repo))) {
+        if (config.code === "auto" && !(await checkoutsNoticed(join(project.root, "repos", repo)))) firstShares.push(repo);
+      }
+      if (firstShares.length) {
+        for (const repo of firstShares) await noteCheckoutsNoticed(join(project.root, "repos", repo));
         notify(ctx, `Syncing checkouts (branches, unpushed commits, uncommitted changes) of ${firstShares.join(", ")} through ${firstShares.length > 1 ? "their remotes" : "its remote"} (refs/pi-checkouts/…); anyone who can read a remote can read them. /sync code off stops it for this project.`, "info");
       }
       if (asked.length && !projectNoticed.has(`ask:${project.id}`)) {
         projectNoticed.add(`ask:${project.id}`);
         notify(ctx, `Checkouts of ${asked.join(", ")} are not synced with your other devices. /sync code on syncs every repository in this project.`, "info");
       }
+      // Transient failures (offline, timeouts, a busy checkout) retry quietly; only one that keeps failing until the
+      // poll backs off is worth telling, since it may be an SSH agent waiting for approval.
+      const stuck = results.find((item) => item.transient);
+      if (stuck && options.failId && idleBackedOff(options.failId) && !projectNoticed.has(`stuck:${project.id}`)) {
+        projectNoticed.add(`stuck:${project.id}`);
+        notify(ctx, `${stuck.message!.replace(/\.?$/, ".")} Checkouts stop retrying until your next turn.`, "warning");
+      }
       for (const item of results) {
-        if (!item.message) continue;
+        if (!item.message || item.transient) continue;
         const key = `${item.repo}:${item.key}:${item.result}:${item.message}`;
         if (!options.notifyAll && projectNoticed.has(key)) continue;
         projectNoticed.add(key);
@@ -916,7 +931,6 @@ export default function syncExtension(pi: ExtensionAPI) {
   const PUSH_RETRY_MS = 60_000;
   // A failed push may be a credential prompt (e.g. an SSH agent), so the poll backs off, then waits for the next turn.
   const MAX_POLL_FAILURES = 3;
-  const OFFLINE_GIT = /could not resolve host|network is unreachable|connection (refused|timed out|reset)|operation timed out|no route to host|temporary failure in name resolution|could not read from remote|unable to access/i;
 
   // One push or delete at a time per conversation, so an older snapshot can never land after a newer one.
   const pushChains = new Map<string, Promise<void>>();
@@ -1080,8 +1094,11 @@ export default function syncExtension(pi: ExtensionAPI) {
     if ((projectTurns.get(project.root) ?? 0) > 0) notify(ctx, "A turn is running in this project; checkouts change after it ends.", "info");
     await arriveProjectCode(ctx, project, { force: true });
     const open = await projectDesyncs(project);
+    const denied: string[] = [];
+    for (const repo of projectRepos(project)) if (await remoteDenied(repo)) denied.push(repo.slice(repo.lastIndexOf("/") + 1));
+    if (denied.length) notify(ctx, `Not syncing ${denied.join(", ")}: the remote refuses this account. /sync code on tries again.`, "info");
     if (!open.length) {
-      notify(ctx, "Every checkout in this project is in sync.", "info");
+      if (!denied.length) notify(ctx, "Every checkout in this project is in sync.", "info");
       return;
     }
     for (const item of open) {
@@ -2485,8 +2502,6 @@ export default function syncExtension(pi: ExtensionAPI) {
     turnRoot = project?.root;
     if (!project) return;
     projectTurns.set(project.root, (projectTurns.get(project.root) ?? 0) + 1);
-    const open = (await projectDesyncs(project).catch(() => [])).filter((item) => item.message);
-    if (open.length) notify(ctx, `${open.length === 1 ? open[0]!.message!.replace(/ Nothing was changed\..*$/, "") : `${open.length} checkouts are desynced`}. Edits there stay on this machine until you choose: /sync code`, "warning");
   });
   pi.on("agent_end", async () => endProjectTurn());
 

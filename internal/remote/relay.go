@@ -42,7 +42,9 @@ type SessionMeta struct {
 	Streaming       bool            `json:"streaming"`
 	WaitingDialog   string          `json:"waitingDialog,omitempty"`
 	PendingQuestion json.RawMessage `json:"pendingQuestion,omitempty"`
-	UpdatedAt       time.Time       `json:"updatedAt"`
+	// WatchOnly marks a synchronized conversation's turn published for reading: it accepts no command.
+	WatchOnly bool      `json:"watchOnly,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // Command is an RPC request dispatched from a controller to the owning host.
@@ -63,10 +65,14 @@ type hostReply struct {
 type sseMessage struct {
 	event string
 	data  []byte
+	// watch is the session of a watch-only event; empty for everything else.
+	watch string
 }
 
 type subscriber struct {
 	ch chan sseMessage
+	// watch limits a subscriber to one watch-only session's events.
+	watch string
 }
 
 type hostState struct {
@@ -185,7 +191,7 @@ func (r *Relay) removeHostLocked(hostID string) bool {
 
 // ServeHTTP handles all /v1/remote/* routes with split credentials:
 //   - If remoteToken is empty, every /v1/remote/* route fails closed with 404.
-//   - /v1/remote/host/* requires syncToken (when non-empty).
+//   - /v1/remote/host/* and /v1/remote/watch/:id (one watch-only session's events) require syncToken (when non-empty).
 //   - Controller routes (/v1/remote/sessions, /v1/remote/events, /v1/remote/sessions/:id/*) require remoteToken.
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request, syncToken, remoteToken string) {
 	if remoteToken == "" {
@@ -193,12 +199,20 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request, syncToken, r
 		return
 	}
 	path := req.URL.Path
-	if strings.HasPrefix(path, "/v1/remote/host/") {
+	watch, watching := strings.CutPrefix(path, "/v1/remote/watch/")
+	if watching || strings.HasPrefix(path, "/v1/remote/host/") {
 		if syncToken != "" && !bearerMatch(req.Header.Get("Authorization"), syncToken) {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "a valid sync token is required")
 			return
 		}
-		r.serveHost(w, req)
+		switch {
+		case !watching:
+			r.serveHost(w, req)
+		case watch == "" || strings.Contains(watch, "/") || req.Method != http.MethodGet:
+			writeErr(w, http.StatusNotFound, "not_found", "resource not found")
+		default:
+			r.serveEvents(w, req, watch)
+		}
 		return
 	}
 	if !bearerMatch(req.Header.Get("Authorization"), remoteToken) {
@@ -232,7 +246,7 @@ func (r *Relay) serveController(w http.ResponseWriter, req *http.Request) {
 	case path == "/v1/remote/sessions" && req.Method == http.MethodGet:
 		r.handleListSessions(w)
 	case path == "/v1/remote/events" && req.Method == http.MethodGet:
-		r.handleControllerEvents(w, req)
+		r.serveEvents(w, req, "")
 	case strings.HasPrefix(path, "/v1/remote/sessions/"):
 		r.handleControllerSession(w, req)
 	default:
@@ -395,20 +409,30 @@ func (r *Relay) handleHostEvents(w http.ResponseWriter, req *http.Request) {
 		writeErr(w, http.StatusNotFound, "session_not_registered", "session is not registered for this host")
 		return
 	}
+	var meta SessionMeta
 	if h, ok := r.hosts[payload.HostID]; ok {
 		h.lastSeen = r.now()
+		meta = h.sessions[payload.SessionID]
 	}
 	r.mu.Unlock()
 
+	msg := sseMessage{event: "session_event"}
+	device := ""
+	if meta.WatchOnly {
+		msg.watch, device = payload.SessionID, meta.Device
+	}
 	for _, evt := range payload.Events {
 		envelope, err := json.Marshal(struct {
 			SessionID string          `json:"sessionId"`
 			Event     json.RawMessage `json:"event"`
-		}{SessionID: payload.SessionID, Event: evt})
+			WatchOnly bool            `json:"watchOnly,omitempty"`
+			Device    string          `json:"device,omitempty"`
+		}{SessionID: payload.SessionID, Event: evt, WatchOnly: meta.WatchOnly, Device: device})
 		if err != nil {
 			continue
 		}
-		r.broadcast(sseMessage{event: "session_event", data: envelope})
+		msg.data = envelope
+		r.broadcast(msg)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -453,7 +477,8 @@ func (r *Relay) handleListSessions(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
-func (r *Relay) handleControllerEvents(w http.ResponseWriter, req *http.Request) {
+// serveEvents streams every session's events to a controller, or (watch set) one watch-only session's events.
+func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch string) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming_unsupported", "streaming is not supported")
@@ -468,7 +493,7 @@ func (r *Relay) handleControllerEvents(w http.ResponseWriter, req *http.Request)
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	sub := &subscriber{ch: make(chan sseMessage, subscriberBufSize)}
+	sub := &subscriber{ch: make(chan sseMessage, subscriberBufSize), watch: watch}
 	r.mu.Lock()
 	r.subscribers[sub] = struct{}{}
 	initial := r.sessionsEventLocked()
@@ -480,7 +505,11 @@ func (r *Relay) handleControllerEvents(w http.ResponseWriter, req *http.Request)
 		r.mu.Unlock()
 	}()
 
-	writeSSE(w, "sessions", initial)
+	if watch == "" {
+		writeSSE(w, "sessions", initial)
+	} else {
+		_, _ = io.WriteString(w, ": watching\n\n")
+	}
 	flusher.Flush()
 
 	pingEvery := r.PingEvery
@@ -519,6 +548,13 @@ func (r *Relay) handleControllerSession(w http.ResponseWriter, req *http.Request
 	}
 	sessionID := parts[0]
 	action := parts[1]
+	r.mu.Lock()
+	watchOnly := r.hosts[r.bySession[sessionID]] != nil && r.hosts[r.bySession[sessionID]].sessions[sessionID].WatchOnly
+	r.mu.Unlock()
+	if watchOnly {
+		writeErr(w, http.StatusForbidden, "watch_only", "this conversation can be watched here, not controlled")
+		return
+	}
 
 	switch {
 	case action == "transcript" && len(parts) == 2 && req.Method == http.MethodGet:
@@ -680,6 +716,9 @@ func (r *Relay) broadcast(msg sseMessage) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sub := range r.subscribers {
+		if sub.watch != "" && sub.watch != msg.watch {
+			continue
+		}
 		select {
 		case sub.ch <- msg:
 		default:

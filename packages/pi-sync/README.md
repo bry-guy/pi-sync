@@ -86,6 +86,12 @@ Once a conversation is shared, synchronization runs in the background:
   still running: it shows the steps uploaded so far, with “in use on
   <device>” in the status line, and takes prompts again once that turn is
   done. Code arrives after the turn, not during it.
+- When the server runs the relay (`PI_SYNC_REMOTE_TOKEN` set on `pi-syncd`),
+  the running device also publishes the turn's text as it is written, and a
+  watching device shows its last lines and the running tool under “Working
+  on <device>…”. The stream is for watching only: nothing is detached and no
+  prompt, stop or other command is accepted through it. Text written before
+  a device started watching is not replayed; the uploaded steps cover it.
 - After a take-over, the steps the other device had already uploaded stay in
   the shared conversation; its copy of the whole turn is kept there
   separately. The shared copy can then stop on a tool call with no result.

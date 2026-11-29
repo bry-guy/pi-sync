@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { projectDesyncs, projectFor, resolveCheckout, syncProject } from "../dist/src/session/index.js";
+import { projectDesyncs, projectFor, resolveCheckout, setShareSetting, syncProject } from "../dist/src/session/index.js";
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
 
@@ -299,4 +299,29 @@ test("checkouts: a remote snapshot with no local record and no checkout is follo
   assert.equal((await sync(web, "web", { fetch: false }))["wt/merged"], undefined, "share only: nothing to share");
   assert.equal((await sync(web, "web"))["wt/merged"].result, "created");
   assert.equal(existsSync(wt(web, "merged")), true);
+});
+
+test("checkouts: an unreachable remote ends the pass with one quiet failure", async () => {
+  const { laptop } = setup();
+  git(laptop.root, "clone", "-q", git(laptop.app, "remote", "get-url", "origin"), join(laptop.root, "repos", "zzz"));
+  git(laptop.app, "remote", "set-url", "origin", "https://nonexistent.invalid/app.git");
+  const results = await syncProject(laptop.project, { device: "macbook", allowed, fetch: true, apply: true });
+  assert.equal(results.length, 1, "the other repository waits for the next pass");
+  assert.equal(results[0].result, "failed");
+  assert.equal(results[0].transient, true);
+});
+
+test("checkouts: a remote that refuses this account stops syncing the repository once, until /sync code on", async () => {
+  const { laptop } = setup();
+  const remote = git(laptop.app, "remote", "get-url", "origin");
+  const hook = join(remote, "hooks", "pre-receive");
+  writeFileSync(hook, "#!/bin/sh\necho 'ERROR: Permission to t/app.git denied to t.' >&2\nexit 1\n");
+  chmodSync(hook, 0o755);
+  git(laptop.app, "worktree", "add", "-q", "-b", "feat", wt(laptop, "feat"));
+  const first = await syncProject(laptop.project, { device: "macbook", allowed, fetch: true, apply: true });
+  assert.deepEqual(first.map((item) => item.result), ["stopped"], "one notice, not one failure per checkout");
+  assert.match(first[0].message, /can't push to its remote/);
+  assert.deepEqual(await syncProject(laptop.project, { device: "macbook", allowed, fetch: true, apply: true }), []);
+  await setShareSetting(laptop.app, true);
+  assert.equal(git(laptop.app, "config", "--local", "--get-regexp", "^pi-sync\\.").includes("remoteDenied"), false);
 });

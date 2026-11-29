@@ -231,6 +231,12 @@ folder is missing is left alone everywhere. Removing a worktree keeps its
 branch; deleting a branch does not sync. `/sync code on|off` applies to every
 repository in the project. Pushing branches upstream stays yours.
 
+An unreachable remote (offline, or a timeout) ends that check quietly and the
+next one retries; pi-sync says so only once retries back off. A remote that
+refuses your account (no push access, such as an upstream you cloned) stops
+syncing that repository's checkouts on this machine after one notice
+(`git config pi-sync.remoteDenied`); `/sync code on` tries again.
+
 Background runs from pi-background enroll and hold the lease like turns typed
 in the terminal.
 

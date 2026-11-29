@@ -216,6 +216,8 @@ export class RemoteHost {
     if (!res.ok) return "retry";
     this.registered = true;
     this.setStatus("online");
+    // Flush events pushed while registration was in flight instead of waiting for the next push.
+    if (this.eventQueue.length > 0) void this.flushEvents();
     return "ok";
   }
 

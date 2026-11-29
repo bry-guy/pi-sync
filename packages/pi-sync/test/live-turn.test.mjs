@@ -384,6 +384,7 @@ test("a synchronized turn publishes its text to the relay for watching only, and
   await until(() => server.relay.removed === 1, "the stream to end with the turn");
   assert.deepEqual(server.relay.events.map((event) => event.type), ["message_start", "text_delta", "text_delta", "tool_start", "tool_end", "message_end", "turn_end"]);
   assert.equal(server.relay.events[0].parentId, "u2", "a watcher can match the streamed message to the saved one");
+  assert.equal(server.relay.events[1].parentId, "u2", "a watcher joining mid-message still knows the saved message id");
   assert.equal(server.relay.events.filter((event) => event.delta).map((event) => event.delta).join(""), "echo: go");
 
   assert.deepEqual(host.entries.filter((entry) => entry.type === "custom"), [], "no remote-control or detach entry is written");

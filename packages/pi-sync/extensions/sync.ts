@@ -1882,10 +1882,12 @@ export default function syncExtension(pi: ExtensionAPI) {
   let remoteHost: RemoteHost | undefined;
   // A synchronized turn's live events, published for watching only: nothing is detached, no command is accepted.
   let liveHost: RemoteHost | undefined;
+  let liveParentId: string | null = null;
   const watchOnly = () => ({ status: 403, body: { error: "watch_only", message: "This conversation can be watched here, not controlled." } });
   /** Starts with a synchronized turn; never awaited, and silent when the server has no relay. */
   const startLiveHost = (ctx: ExtensionContext) => {
     if (liveHost || remoteHost || !lease) return;
+    liveParentId = null;
     liveHost = new RemoteHost({
       baseUrl: lease.binding.serverUrl,
       token: process.env.PI_SYNC_TOKEN?.trim() || undefined,
@@ -1897,6 +1899,7 @@ export default function syncExtension(pi: ExtensionAPI) {
   const stopLiveHost = () => {
     const host = liveHost;
     liveHost = undefined;
+    liveParentId = null;
     if (host) void host.flush().then(() => host.stop()).catch(() => undefined);
   };
   let remoteCtx: ExtensionContext | undefined;
@@ -2510,15 +2513,19 @@ export default function syncExtension(pi: ExtensionAPI) {
     if (!host) return;
     const role = (event as { message?: { role?: string } }).message?.role;
     // parentId: the entry this message will follow, so a watcher can tell the streamed text from the saved message.
-    if (role === "assistant") host.pushEvent({ type: "message_start", role: "assistant", parentId: ctx.sessionManager.getLeafId?.() ?? null });
+    if (role === "assistant") {
+      liveParentId = ctx.sessionManager.getLeafId?.() ?? null;
+      host.pushEvent({ type: "message_start", role: "assistant", parentId: liveParentId });
+    }
   });
 
   pi.on("message_update", async (event) => {
     const host = remoteHost ?? liveHost;
     if (!host) return;
     const e = (event as { assistantMessageEvent?: { type?: string; delta?: string } }).assistantMessageEvent;
-    if (e?.type === "text_delta" && e.delta) host.pushEvent({ type: "text_delta", delta: e.delta });
-    else if (e?.type === "thinking_delta" && e.delta) host.pushEvent({ type: "thinking_delta", delta: e.delta });
+    const parent = liveHost && !remoteHost && liveParentId ? { parentId: liveParentId } : {};
+    if (e?.type === "text_delta" && e.delta) host.pushEvent({ type: "text_delta", delta: e.delta, ...parent });
+    else if (e?.type === "thinking_delta" && e.delta) host.pushEvent({ type: "thinking_delta", delta: e.delta, ...parent });
   });
 
   pi.on("message_end", async (event, ctx) => {
@@ -2526,7 +2533,10 @@ export default function syncExtension(pi: ExtensionAPI) {
     const host = remoteHost ?? liveHost;
     if (!host) return;
     const role = (event as { message?: { role?: string } }).message?.role;
-    if (role === "assistant") host.pushEvent({ type: "message_end", role: "assistant" });
+    if (role === "assistant") {
+      liveParentId = null;
+      host.pushEvent({ type: "message_end", role: "assistant" });
+    }
   });
 
   pi.on("tool_execution_start", async (event) => {

@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { DENIED_GIT, OFFLINE_GIT, REMOTE_DENIED_CONFIG_KEY, git, oversized, remoteName, treeOf, workingTree } from "./code.js";
+import { DENIED_GIT, OFFLINE_GIT, REMOTE_DENIED_CONFIG_KEY, git, oversized, remoteDenied, remoteName, treeOf, workingTree } from "./code.js";
 
 /**
  * Checkout sync for pi projects.
@@ -182,7 +182,7 @@ export async function syncProject(project: Project, options: SyncOptions): Promi
   const results: SyncResult[] = [];
   for (const repo of projectRepos(project)) {
     if (!(await options.allowed(repo))) continue;
-    if ((await out(repo, ["config", "--local", "--get", REMOTE_DENIED_CONFIG_KEY])) === "true") continue;
+    if (await remoteDenied(repo)) continue;
     const name = basename(repo);
     const remote = await remoteName(repo);
     if (!remote) continue;

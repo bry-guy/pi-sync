@@ -343,6 +343,31 @@ export default function syncExtension(pi: ExtensionAPI) {
     if (known) await store.set(known);
     return known;
   };
+  /**
+   * pi copies a session it opens by id from another folder (and on `pi --fork`) into a new session whose header
+   * names the original file. A copy that holds everything the original synced carries on that conversation, so
+   * its turns keep syncing instead of splitting off unseen. A forked earlier message (/fork) lacks the last synced
+   * entry and stays separate.
+   */
+  const adoptCopy = async (ctx: ExtensionContext): Promise<SyncBinding | undefined> => {
+    const parent = ctx.sessionManager.getHeader()?.parentSession;
+    const file = ctx.sessionManager.getSessionFile();
+    if (!parent || !file) return undefined;
+    const from = (await store.all()).find((item) => resolvePath(item.materializedFile) === resolvePath(parent));
+    if (!from?.syncedLastId || from.state !== "ready") return undefined;
+    // The original is mid-turn in another pi; it keeps the conversation.
+    if (from.leasePid && from.leasePid !== process.pid && pidAlive(from.leasePid)) return undefined;
+    if (!ctx.sessionManager.getEntries().some((entry) => entry.id === from.syncedLastId)) return undefined;
+    const binding: SyncBinding = { ...from, nativeSessionId: ctx.sessionManager.getSessionId(), materializedFile: file };
+    delete binding.leaseToken;
+    delete binding.leasePid;
+    delete binding.leaseExpiresAt;
+    await store.set(binding);
+    await store.remove(from.nativeSessionId);
+    remembered.delete(from.nativeSessionId);
+    notify(ctx, `This copy carries on the synced conversation${from.title ? ` "${from.title}"` : ""}.`, "info");
+    return binding;
+  };
   const LINK_ENTRY = "pi-sync-link";
   const detachedHere = (ctx: ExtensionContext) => {
     const marker = [...ctx.sessionManager.getEntries()].reverse().find((entry) => entry.type === "custom" && (entry as { customType?: string }).customType === LINK_ENTRY) as { data?: { detached?: boolean } } | undefined;
@@ -2339,7 +2364,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     refreshDispatched = false;
     stopPoll();
     await store.load();
-    let binding = await bindingFor(currentSessionId);
+    let binding = (await bindingFor(currentSessionId)) ?? (await adoptCopy(ctx).catch(() => undefined));
     if (!binding) {
       setStatus(ctx);
       if (shouldRemoteControl(ctx, undefined)) void startRemoteHost(ctx);

@@ -1,7 +1,7 @@
 // A turn running on one device shows its progress on the others: the extension against a stand-in Pi host and an
 // in-memory sync server (through globalThis.fetch).
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -176,6 +176,7 @@ class Host {
       sessionManager: {
         getSessionId: () => host.id,
         getSessionFile: () => host.file,
+        getHeader: () => JSON.parse(readFileSync(host.file, "utf8").split("\n")[0]),
         getSessionDir: () => dirname(host.file),
         getSessionName: () => undefined,
         getEntries: () => [...host.entries],
@@ -420,4 +421,35 @@ test("a device following a turn shows the text the other device is writing, acro
 
   server.lease = null;
   await until(() => host.widgets["pi-sync-remote"] === undefined && watcher.closed, "the widget and the subscription to end with the turn");
+});
+
+test("a copy pi made of a synced session (opened by id from another folder) carries on the conversation", async () => {
+  const { host, server, binding, dir } = await device(first);
+  const copyId = "copy-1";
+  const copy = join(dir, "elsewhere", `${copyId}.jsonl`);
+  const header = { type: "session", version: 3, id: copyId, timestamp: T, cwd: join(dir, "elsewhere"), parentSession: host.file };
+  mkdirSync(dirname(copy), { recursive: true });
+  writeFileSync(copy, [header, ...first].map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const store = new BindingStore(join(dir, "agent"));
+  const there = new Host(copyId, copy);
+  await there.boot("resume");
+  assert.equal(await binding(), undefined, "the original no longer holds the conversation");
+  const adopted = await store.get(copyId);
+  assert.deepEqual([adopted.canonicalSessionId, adopted.materializedFile], [host.id, copy]);
+  assert.match(there.notes.join("\n"), /carries on the synced conversation/);
+
+  await there.emit("input", { text: "more" });
+  there.idle = false;
+  await there.step(msg("u2", "a1", "user", "more"));
+  await there.step(msg("a2", "u2", "assistant", "echo: more"));
+  there.idle = true;
+  await there.emit("agent_settled", {});
+  await until(() => server.entries.length === 4, "the copy's turn to reach the server");
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "u2", "a2"]);
+
+  const branch = join(dir, "elsewhere", "branch-1.jsonl");
+  writeFileSync(branch, [{ ...header, id: "branch-1", parentSession: copy }, first[0]].map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const forked = new Host("branch-1", branch);
+  await forked.boot("resume");
+  assert.equal(await store.get("branch-1"), undefined, "a fork from an earlier message stays its own session");
 });

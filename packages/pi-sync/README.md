@@ -185,7 +185,7 @@ stays available through `/resume` and is never uploaded again.
 Lease tokens are device-local state; they are never
 written to synchronized session entries or Git metadata.
 
-Hosts such as pi-ez-web run the extension in JSON mode, which disables the
+Hosts such as pi-web run the extension in JSON mode, which disables the
 background poll. They call `/sync auto-check` (or `/sync reconcile`) instead;
 it returns `{ outcome: "unchanged" | "busy" | "conflict" | "refreshed" }`.
 

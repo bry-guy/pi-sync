@@ -76,7 +76,7 @@ export class BindingStore {
   }
 
   // Every read and mutation goes to disk: several Pi processes (and every session runtime in a
-  // host such as pi-ez-web) share this file, so an in-memory copy would overwrite their changes.
+  // host such as pi-web) share this file, so an in-memory copy would overwrite their changes.
   async get(nativeSessionId: string): Promise<SyncBinding | undefined> {
     await this.load();
     const value = this.bindings.get(nativeSessionId);

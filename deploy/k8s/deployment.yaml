@@ -48,7 +48,7 @@ spec:
                   name: pi-sync-token
                   key: PI_SYNC_TOKEN
                   optional: true
-            # Enables /v1/remote/* controller routes; held only by pi-syncd and pi-ez-web (never workers).
+            # Enables /v1/remote/* controller routes; held only by pi-syncd and pi-web (never workers).
             - name: PI_SYNC_REMOTE_TOKEN
               valueFrom:
                 secretKeyRef:

@@ -74,7 +74,7 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 // Other local-only entries (model changes, names, extension state) are carried onto the newer copy.
 const CONTEXT_ENTRY_TYPES = new Set(["message", "custom_message", "compaction", "branch_summary"]);
 // State that must outlive this extension instance: session replacement re-creates it, and hosts may re-evaluate
-// this module per session (pi-ez-web loads extensions without a module cache). One process may also host many
+// this module per session (pi-web loads extensions without a module cache). One process may also host many
 // sessions, so entries are keyed by the session or file they are meant for, never a single shared slot.
 const shared = ((globalThis as Record<symbol, unknown>)[Symbol.for("pi-sync.shared")] ??= {
   // New sessions that continue a deleted synchronized conversation and should enroll after their first reply.
@@ -219,7 +219,7 @@ function entriesFingerprint(entries: readonly { id?: unknown }[], headEntryId: s
  */
 /**
  * Whether the local copy holds the whole canonical conversation. Bindings written before counts were recorded (or by
- * hosts such as pi-ez-web) fall back to comparing ids.
+ * hosts such as pi-web) fall back to comparing ids.
  */
 function holdsCanonical(local: readonly { id?: unknown }[], binding: SyncBinding, canonical: readonly { id?: unknown }[]): boolean {
   if (binding.syncedCount !== undefined) return syncedPrefix(local, binding) === canonical.length;
@@ -454,7 +454,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     }
   };
 
-  /** Command failures are thrown for host integrations (pi-ez-web) and only shown in interactive Pi. */
+  /** Command failures are thrown for host integrations (pi-web) and only shown in interactive Pi. */
   const fail = (ctx: ExtensionContext, code: string, message: string): never | void => {
     notify(ctx, message, "error");
     if (ctx.mode === "json") throw Object.assign(new Error(message), { code });
@@ -1460,7 +1460,7 @@ export default function syncExtension(pi: ExtensionAPI) {
     return { outcome: result.written.copyTitle ? "conflict" : "refreshed", sessionId, switched: true };
   };
 
-  /** Host-driven (pi-ez-web) check: refresh when the canonical copy moved, otherwise report. */
+  /** Host-driven (pi-web) check: refresh when the canonical copy moved, otherwise report. */
   /** An unlisted conversation was either deleted for inactivity (410) or lost (404). */
   const isDeleted = (binding: SyncBinding): Promise<boolean> =>
     clientFor(binding.serverUrl).get(binding.canonicalSessionId, { timeoutMs: REQUEST_TIMEOUT_MS }).then(
@@ -1594,7 +1594,7 @@ export default function syncExtension(pi: ExtensionAPI) {
 
   const startPoll = (ctx: ExtensionContext) => {
     stopPoll();
-    // Print-mode runs and headless subagents end before a poll matters; hosts with a UI (TUI, RPC, pi-ez-web) follow.
+    // Print-mode runs and headless subagents end before a poll matters; hosts with a UI (TUI, RPC, pi-web) follow.
     if (!ctx.hasUI) return;
     const generation = pollGeneration;
     // Chained rather than an interval so a slow poll never overlaps the next one.
@@ -1603,7 +1603,7 @@ export default function syncExtension(pi: ExtensionAPI) {
         try {
           ctx.sessionManager.getSessionId();
         } catch {
-          // Stale ctx: the host disposed this session without a shutdown event (pi-ez-web does); stop polling it.
+          // Stale ctx: the host disposed this session without a shutdown event (pi-web does); stop polling it.
           if (generation === pollGeneration) stopPoll();
           return;
         }
@@ -2282,7 +2282,7 @@ export default function syncExtension(pi: ExtensionAPI) {
       }
       if (command === "auto-check" || command === "reconcile") {
         const result: unknown = await checkCurrent(ctx);
-        // SAFETY: Pi types command handlers as void, but host integrations (pi-ez-web) read the returned CheckResult.
+        // SAFETY: Pi types command handlers as void, but host integrations (pi-web) read the returned CheckResult.
         return result as void;
       }
       if (command === "fresh") {

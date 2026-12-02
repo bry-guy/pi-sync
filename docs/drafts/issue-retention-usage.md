@@ -24,4 +24,4 @@ pi-syncd keeps every synced session and entry forever. There is no retention, pr
 - Per-device attribution needs the producing device on each entry; `Record.Devices` only lists devices that touched the session.
 
 ## Consumers
-- pi-ez-web Settings → Usage page (tokens and cost per model per day, all devices).
+- pi-web Settings → Usage page (tokens and cost per model per day, all devices).

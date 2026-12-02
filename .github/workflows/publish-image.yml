@@ -57,12 +57,14 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/pi-syncd
           tags: |
             type=raw,value=${{ steps.source.outputs.tag }},enable=${{ startsWith(github.ref, 'refs/heads/feature/') || github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=sha,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -77,7 +79,7 @@ jobs:
   # Roll back by reverting that commit.
   deploy:
     needs: image
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'bry-guy/pi-sync' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

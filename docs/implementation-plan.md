@@ -1,6 +1,6 @@
 # pi-sync implementation plan
 
-Status: implementation baseline (protocol, CLI handoff, pi-ez-web refresh, and vendored client integration implemented; deployment rollout remains separate)
+Status: implementation baseline (protocol, CLI handoff, pi-web refresh, and vendored client integration implemented; deployment rollout remains separate)
 
 ## Context
 
@@ -8,7 +8,7 @@ Pi conversations are native append-only JSONL trees. Their entry IDs and
 `parentId` links preserve conversation branches, but the files also contain
 machine-local paths and are unsafe to edit from two Pi runtimes at once.
 The desired experience is continuity between multiple CLI installations and
-pi-ez-web for one person who intentionally uses only one writer at a time.
+pi-web for one person who intentionally uses only one writer at a time.
 
 `pi-sync` will provide the shared authority for enrolled conversations. It is
 not a remote agent runtime: models, tools, repositories, and worktrees remain
@@ -22,7 +22,7 @@ The complete system is split across three repositories:
 - `pi-sync` owns the protocol, Go server, reusable TypeScript client, Pi
   extension and skill, generic container image, and generic Kubernetes
   manifests.
-- `pi-ez-web` owns its adapter, enrollment UI, supervisor coordination, and the
+- `pi-web` owns its adapter, enrollment UI, supervisor coordination, and the
   production-backed frontend preview mode.
 - `infra` owns the site-specific persistent storage, tailnet-only route, Argo CD
   bootstrap, rollout tasks, and production/preview platform wiring.
@@ -35,7 +35,7 @@ The complete system is split across three repositories:
 - Every enrolled conversation has one canonical snapshot on `pi-syncd`.
 - A client must hold the conversation's exclusive lease to update it.
 - CLI clients acquire a lease for each durable turn and release it after the
-  settled snapshot uploads. Host clients such as pi-ez-web acquire a lease only
+  settled snapshot uploads. Host clients such as pi-web acquire a lease only
   around a run, refresh, or other mutation.
 - Clients upload complete settled snapshots. The server uses opaque ETags for
   compare-and-swap and never overwrites a stale base.
@@ -72,7 +72,7 @@ mise.toml                        public build, test, and check tasks
 
 Use one Go module at the repository root and one npm package beneath
 `packages/pi-sync`. The npm package must export its HTTP/session client so
-pi-ez-web can consume the same protocol implementation that the extension uses.
+pi-web can consume the same protocol implementation that the extension uses.
 
 ## Protocol v1
 
@@ -335,7 +335,7 @@ a different workspace path, and then return the updated conversation to A.
 4. Implement the Pi commands, lifecycle hooks, and skill.
 5. Prove CLI-to-CLI synchronization locally.
 6. Add generic container and Kubernetes release artifacts.
-7. Integrate pi-ez-web through its repository plan.
+7. Integrate pi-web through its repository plan.
 8. Roll out the selfhost deployment through the infra repository plan.
 
 The first tagged protocol remains `v1`; compatibility changes require a new API

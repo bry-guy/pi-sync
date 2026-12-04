@@ -341,3 +341,163 @@ func TestWatchOnlySessionRefusesCommandsAndStreamsToSyncToken(t *testing.T) {
 		t.Fatalf("watch stream got %s", data)
 	}
 }
+
+type sseFrame struct{ id, event, data string }
+
+// openStream reads a relay SSE stream frame by frame; comments are skipped.
+func openStream(t *testing.T, url, token, lastID string) func() sseFrame {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	if lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		res.Body.Close()
+	})
+	reader := bufio.NewReader(res.Body)
+	return func() sseFrame {
+		var f sseFrame
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("sse read: %v", err)
+			}
+			line = strings.TrimRight(line, "\r\n")
+			switch {
+			case line == "" && f.event != "":
+				return f
+			case strings.HasPrefix(line, "id: "):
+				f.id = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "event: "):
+				f.event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				f.data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}
+}
+
+func pushEvents(t *testing.T, base, session, epoch string, from, to int) {
+	t.Helper()
+	events := []map[string]any{}
+	for seq := from; seq <= to; seq++ {
+		events = append(events, map[string]any{"type": "text_delta", "delta": "x", "seq": seq})
+	}
+	res := doReq(t, "POST", base+"/v1/remote/host/events", "sync-tok", map[string]any{"hostId": "h-" + session, "sessionId": session, "epoch": epoch, "events": events})
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("push events: %d", res.StatusCode)
+	}
+}
+
+func eventSeq(t *testing.T, f sseFrame) (string, uint64) {
+	t.Helper()
+	var env struct {
+		Epoch string `json:"epoch"`
+		Seq   uint64 `json:"seq"`
+	}
+	if f.event != "session_event" || json.Unmarshal([]byte(f.data), &env) != nil || f.id == "" {
+		t.Fatalf("not a numbered session event: %+v", f)
+	}
+	return env.Epoch, env.Seq
+}
+
+func TestRelayResumesSessionEventsByNumber(t *testing.T) {
+	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
+	res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h-s1", "device": "mac"})
+	res.Body.Close()
+
+	read := openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", "")
+	if f := read(); f.event != "sessions" {
+		t.Fatalf("first frame %+v", f)
+	}
+	pushEvents(t, srv.URL, "s1", "e1", 1, 2)
+	var lastID string
+	for want := uint64(1); want <= 2; want++ {
+		f := read()
+		if epoch, seq := eventSeq(t, f); epoch != "e1" || seq != want {
+			t.Fatalf("got %s/%d, want e1/%d", epoch, seq, want)
+		}
+		lastID = f.id
+	}
+
+	// Events sent while the reader was away come back, in order, then the session list, which names the last one.
+	pushEvents(t, srv.URL, "s1", "e1", 3, 4)
+	read = openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", lastID)
+	for want := uint64(3); want <= 4; want++ {
+		if _, seq := eventSeq(t, read()); seq != want {
+			t.Fatalf("replayed seq %d, want %d", seq, want)
+		}
+	}
+	f := read()
+	if f.event != "sessions" || !strings.Contains(f.data, `"epoch":"e1","seq":4`) {
+		t.Fatalf("after replay: %+v", f)
+	}
+
+	// Re-registering (a metadata update) keeps the numbers; an event without a number still flows, without one.
+	res = doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h-s1", "device": "mac", "title": "t"})
+	res.Body.Close()
+	if f := read(); f.event != "sessions" || !strings.Contains(f.data, `"seq":4`) {
+		t.Fatalf("re-register: %+v", f)
+	}
+	res = doReq(t, "POST", srv.URL+"/v1/remote/host/events", "sync-tok", map[string]any{"hostId": "h-s1", "sessionId": "s1", "events": []any{map[string]any{"type": "turn_end"}}})
+	res.Body.Close()
+	if f := read(); f.event != "session_event" || f.id == "" || strings.Contains(f.data, `"seq"`) || !strings.Contains(f.data, "turn_end") {
+		t.Fatalf("unnumbered event: %+v", f)
+	}
+
+	// A position from another relay process cannot be served: the reader is told to reload.
+	read = openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", "deadbeef-3")
+	if f := read(); f.event != "resync" {
+		t.Fatalf("foreign position: %+v", f)
+	}
+	if f := read(); f.event != "sessions" {
+		t.Fatalf("after resync: %+v", f)
+	}
+}
+
+func TestRelayAsksForResyncWhenTheReplayNoLongerHoldsTheGap(t *testing.T) {
+	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
+	res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h-s1", "device": "mac"})
+	res.Body.Close()
+	pushEvents(t, srv.URL, "s1", "e1", 1, 1)
+	read := openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", "")
+	read() // sessions
+	pushEvents(t, srv.URL, "s1", "e1", 2, 2)
+	first := read().id
+
+	pushEvents(t, srv.URL, "s1", "e1", 3, replayMaxEvents+10)
+	read = openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", first)
+	if f := read(); f.event != "resync" {
+		t.Fatalf("overflowed replay: %+v", f)
+	}
+	if f := read(); f.event != "sessions" {
+		t.Fatalf("after resync: %+v", f)
+	}
+}
+
+func TestWatchStreamResumesOnlyItsSession(t *testing.T) {
+	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
+	for _, id := range []string{"w1", "r1"} {
+		res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": id, "hostId": "h-" + id, "device": "mac", "watchOnly": id == "w1"})
+		res.Body.Close()
+	}
+	read := openStream(t, srv.URL+"/v1/remote/watch/w1", "sync-tok", "")
+	pushEvents(t, srv.URL, "w1", "e1", 1, 1)
+	last := read().id
+	pushEvents(t, srv.URL, "r1", "e9", 1, 3)
+	pushEvents(t, srv.URL, "w1", "e1", 2, 2)
+	read = openStream(t, srv.URL+"/v1/remote/watch/w1", "sync-tok", last)
+	if f := read(); !strings.Contains(f.data, `"sessionId":"w1"`) {
+		t.Fatalf("watch replay: %+v", f)
+	} else if _, seq := eventSeq(t, f); seq != 2 {
+		t.Fatalf("watch replay seq %d", seq)
+	}
+}

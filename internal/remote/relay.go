@@ -26,6 +26,9 @@ const (
 	maxReplyBytes     = 16 << 20
 	maxCommandBytes   = 10 << 20
 	subscriberBufSize = 256
+	// The relay keeps the latest session events so a reader that reconnects gets what it missed.
+	replayMaxEvents = 4096
+	replayMaxBytes  = 4 << 20
 )
 
 // SessionMeta describes a live remote-controlled session on a connected host.
@@ -43,7 +46,10 @@ type SessionMeta struct {
 	WaitingDialog   string          `json:"waitingDialog,omitempty"`
 	PendingQuestion json.RawMessage `json:"pendingQuestion,omitempty"`
 	// WatchOnly marks a synchronized conversation's turn published for reading: it accepts no command.
-	WatchOnly bool      `json:"watchOnly,omitempty"`
+	WatchOnly bool `json:"watchOnly,omitempty"`
+	// Epoch and Seq name the last numbered event relayed for this session (the host numbers them).
+	Epoch     string    `json:"epoch,omitempty"`
+	Seq       uint64    `json:"seq,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
@@ -65,8 +71,15 @@ type hostReply struct {
 type sseMessage struct {
 	event string
 	data  []byte
+	// id is the stream position of a session event ("<relay epoch>-<n>"); empty for everything else.
+	id string
 	// watch is the session of a watch-only event; empty for everything else.
 	watch string
+}
+
+type replayEntry struct {
+	n   uint64
+	msg sseMessage
 }
 
 type subscriber struct {
@@ -102,6 +115,11 @@ type Relay struct {
 	bySession   map[string]string // sessionId -> hostId
 	pending     map[string]*pendingRPC
 	subscribers map[*subscriber]struct{}
+	// Session events are numbered per relay process; replay holds the latest ones for reconnecting readers.
+	epoch       string
+	lastN       uint64
+	replay      []replayEntry
+	replayBytes int
 	stopCh      chan struct{}
 	stopOnce    sync.Once
 	now         func() time.Time
@@ -116,6 +134,7 @@ func New() *Relay {
 		bySession:   make(map[string]string),
 		pending:     make(map[string]*pendingRPC),
 		subscribers: make(map[*subscriber]struct{}),
+		epoch:       newReqID()[:8],
 		stopCh:      make(chan struct{}),
 		now:         time.Now,
 	}
@@ -281,6 +300,9 @@ func (r *Relay) handleHostRegister(w http.ResponseWriter, req *http.Request) {
 	}
 	h := r.ensureHostLocked(meta.HostID)
 	h.lastSeen = r.now()
+	if prev, ok := h.sessions[meta.SessionID]; ok {
+		meta.Epoch, meta.Seq = prev.Epoch, prev.Seq
+	}
 	h.sessions[meta.SessionID] = meta
 	r.bySession[meta.SessionID] = meta.HostID
 	snapshot := r.sessionsEventLocked()
@@ -396,6 +418,7 @@ func (r *Relay) handleHostEvents(w http.ResponseWriter, req *http.Request) {
 	var payload struct {
 		HostID    string            `json:"hostId"`
 		SessionID string            `json:"sessionId"`
+		Epoch     string            `json:"epoch"`
 		Events    []json.RawMessage `json:"events"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -403,18 +426,15 @@ func (r *Relay) handleHostEvents(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	owner, exists := r.bySession[payload.SessionID]
-	if !exists || owner != payload.HostID {
-		r.mu.Unlock()
+	h := r.hosts[payload.HostID]
+	if !exists || owner != payload.HostID || h == nil {
 		writeErr(w, http.StatusNotFound, "session_not_registered", "session is not registered for this host")
 		return
 	}
-	var meta SessionMeta
-	if h, ok := r.hosts[payload.HostID]; ok {
-		h.lastSeen = r.now()
-		meta = h.sessions[payload.SessionID]
-	}
-	r.mu.Unlock()
+	h.lastSeen = r.now()
+	meta := h.sessions[payload.SessionID]
 
 	msg := sseMessage{event: "session_event"}
 	device := ""
@@ -422,18 +442,31 @@ func (r *Relay) handleHostEvents(w http.ResponseWriter, req *http.Request) {
 		msg.watch, device = payload.SessionID, meta.Device
 	}
 	for _, evt := range payload.Events {
+		// The host numbers its events; the number goes out beside the event so a reader can line it up with a transcript.
+		var numbered struct {
+			Seq uint64 `json:"seq"`
+		}
+		_ = json.Unmarshal(evt, &numbered)
+		epoch := ""
+		if numbered.Seq > 0 {
+			epoch = payload.Epoch
+			meta.Epoch, meta.Seq = epoch, numbered.Seq
+		}
 		envelope, err := json.Marshal(struct {
 			SessionID string          `json:"sessionId"`
 			Event     json.RawMessage `json:"event"`
+			Epoch     string          `json:"epoch,omitempty"`
+			Seq       uint64          `json:"seq,omitempty"`
 			WatchOnly bool            `json:"watchOnly,omitempty"`
 			Device    string          `json:"device,omitempty"`
-		}{SessionID: payload.SessionID, Event: evt, WatchOnly: meta.WatchOnly, Device: device})
+		}{SessionID: payload.SessionID, Event: evt, Epoch: epoch, Seq: numbered.Seq, WatchOnly: meta.WatchOnly, Device: device})
 		if err != nil {
 			continue
 		}
 		msg.data = envelope
-		r.broadcast(msg)
+		r.publishLocked(msg)
 	}
+	h.sessions[payload.SessionID] = meta
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -493,8 +526,14 @@ func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch stri
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	after := req.Header.Get("Last-Event-ID")
+	if q := req.URL.Query().Get("after"); q != "" {
+		after = q
+	}
 	sub := &subscriber{ch: make(chan sseMessage, subscriberBufSize), watch: watch}
 	r.mu.Lock()
+	// Taken under the lock that numbers events, so the replay and the live stream neither overlap nor leave a gap.
+	missed, resumed := r.missedLocked(after, watch)
 	r.subscribers[sub] = struct{}{}
 	initial := r.sessionsEventLocked()
 	r.mu.Unlock()
@@ -505,8 +544,15 @@ func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch stri
 		r.mu.Unlock()
 	}()
 
+	if !resumed {
+		_ = writeSSE(w, "resync", []byte(`{"reason":"events_unavailable"}`))
+	}
+	for _, msg := range missed {
+		_ = writeSSEMessage(w, msg)
+	}
+	// After the replay, so the snapshot's per-session numbers never run ahead of the events before it.
 	if watch == "" {
-		writeSSE(w, "sessions", initial)
+		_ = writeSSE(w, "sessions", initial)
 	} else {
 		_, _ = io.WriteString(w, ": watching\n\n")
 	}
@@ -531,7 +577,7 @@ func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch stri
 			}
 			flusher.Flush()
 		case msg := <-sub.ch:
-			if err := writeSSE(w, msg.event, msg.data); err != nil {
+			if err := writeSSEMessage(w, msg); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -715,6 +761,53 @@ func (r *Relay) sessionsEventLocked() []byte {
 func (r *Relay) broadcast(msg sseMessage) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.fanoutLocked(msg)
+}
+
+// publishLocked numbers a session event, keeps it for replay, and sends it to every subscriber.
+func (r *Relay) publishLocked(msg sseMessage) {
+	r.lastN++
+	msg.id = r.epoch + "-" + strconv.FormatUint(r.lastN, 10)
+	r.replay = append(r.replay, replayEntry{n: r.lastN, msg: msg})
+	r.replayBytes += len(msg.data)
+	drop := 0
+	for len(r.replay)-drop > replayMaxEvents || (r.replayBytes > replayMaxBytes && len(r.replay)-drop > 1) {
+		r.replayBytes -= len(r.replay[drop].msg.data)
+		drop++
+	}
+	if drop > 0 {
+		r.replay = append(r.replay[:0:0], r.replay[drop:]...)
+	}
+	r.fanoutLocked(msg)
+}
+
+// missedLocked returns the session events after the stream position `after` ("<relay epoch>-<n>") for one subscriber.
+// resumed is false when the reader asked to resume and the relay can no longer serve every event it missed (the
+// relay restarted or already dropped them): the reader must reload its transcripts.
+func (r *Relay) missedLocked(after, watch string) (missed []sseMessage, resumed bool) {
+	if after == "" {
+		return nil, true
+	}
+	epoch, raw, ok := strings.Cut(after, "-")
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if !ok || err != nil || epoch != r.epoch || n > r.lastN {
+		return nil, false
+	}
+	if n == r.lastN {
+		return nil, true
+	}
+	if len(r.replay) == 0 || r.replay[0].n > n+1 {
+		return nil, false
+	}
+	for _, entry := range r.replay {
+		if entry.n > n && (watch == "" || entry.msg.watch == watch) {
+			missed = append(missed, entry.msg)
+		}
+	}
+	return missed, true
+}
+
+func (r *Relay) fanoutLocked(msg sseMessage) {
 	for sub := range r.subscribers {
 		if sub.watch != "" && sub.watch != msg.watch {
 			continue
@@ -727,7 +820,7 @@ func (r *Relay) broadcast(msg sseMessage) {
 				<-sub.ch
 			}
 			select {
-			case sub.ch <- sseMessage{event: "resync", data: []byte("{}")}:
+			case sub.ch <- sseMessage{event: "resync", data: []byte(`{"reason":"slow_reader"}`)}:
 			default:
 			}
 		}
@@ -773,6 +866,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeSSEMessage(w io.Writer, msg sseMessage) error {
+	if msg.id != "" {
+		if _, err := io.WriteString(w, "id: "+msg.id+"\n"); err != nil {
+			return err
+		}
+	}
+	return writeSSE(w, msg.event, msg.data)
 }
 
 func writeSSE(w io.Writer, event string, data []byte) error {

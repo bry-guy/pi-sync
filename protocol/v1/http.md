@@ -140,3 +140,25 @@ repository of the workspace pointer.
 The id stays reserved: every route for it, including enrollment (`POST /v1/sessions`),
 answers `410 session_deleted` with `details.deletedAt`, so an old local copy cannot upload
 the deleted history again. Deleted conversations are not listed.
+
+## Remote relay: event numbers
+
+The relay (`/v1/remote/*`, on when `PI_SYNC_REMOTE_TOKEN` is set) passes a host's live events to
+readers. Numbers keep a reader from missing an event or applying one twice.
+
+- A host numbers its events. `POST /v1/remote/host/events` carries `epoch` (a random id per host
+  instance) and each event carries `seq` (1, 2, 3, … within that epoch).
+- Each `session_event` the relay sends has `epoch` and `seq` beside `event`. Events without a
+  number still pass through, without one.
+- A `transcript` reply has `epoch` and `seq`: the last event already in it. A reader drops
+  events of that epoch with `seq` at or below it. The host sends those events to the relay
+  before the reply. `streamingMessage` holds the text so far of an assistant message the
+  session has not saved yet (`parentId` is the entry it follows).
+- The session list gives each session's last relayed `epoch` and `seq`.
+- A missing number, or a new epoch, means events were lost: reload the transcript.
+- Every `session_event` has an SSE `id` (a position in the relay's stream). To resume, a
+  reader reconnects to `/v1/remote/events` or `/v1/remote/watch/<id>` with `Last-Event-ID`
+  (or `?after=<id>`). The relay first replays what it still holds after that position. It
+  keeps the latest 4096 events, up to 4 MB, in memory only.
+- When the relay cannot replay every missed event, it sends `event: resync` first (also when
+  a reader falls too far behind). The reader reloads its transcripts.

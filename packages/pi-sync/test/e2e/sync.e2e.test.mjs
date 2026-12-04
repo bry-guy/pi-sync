@@ -188,7 +188,7 @@ test("a device can take over from one that is stuck mid-turn; the stuck reply is
   const { A, B } = await handoff();
   const running = A.prompt("sleep6000 stuck");
   await sleep(800);
-  B.answers.push(true); // confirm the take-over
+  B.answers.push((options) => options.find((option) => option.startsWith("Take it over now")));
   await B.prompt("took over");
   // A uploaded its prompt before it got stuck, so the shared conversation has it; its reply never made it.
   assert.deepEqual(await userTexts(B), ["one", "sleep6000 stuck", "took over"]);
@@ -201,6 +201,44 @@ test("a device can take over from one that is stuck mid-turn; the stuck reply is
   await A.prompt("back on A");
   await sleep(2500);
   assert.deepEqual(await userTexts(B), ["one", "sleep6000 stuck", "took over", "back on A"]);
+});
+
+test("a device can ask the one running the conversation to hand it over; that one stops after its current step", { ...opts, timeout: 120_000 }, async () => {
+  const { A, B } = await handoff();
+  const running = A.prompt("bashtool:sleep 4;");
+  assert.deepEqual(await eventually(() => userTexts(B), ["one", "bashtool:sleep 4;"]), ["one", "bashtool:sleep 4;"]);
+  B.answers.push((options) => options.find((option) => option.startsWith("Ask A")));
+  assert.equal(await B.prompt("mine"), "handled");
+  await running;
+  assert.ok(A.notes.some((note) => /B asked to continue this conversation/.test(note)), A.notes.join("\n"));
+  assert.ok(!(await A.texts()).includes("assistant:echo: bashtool:sleep 4;"), "A stopped before its next model call");
+  assert.deepEqual(await eventually(() => userTexts(B), ["one", "bashtool:sleep 4;", "mine"]), ["one", "bashtool:sleep 4;", "mine"]);
+  assert.equal((await B.texts()).at(-1), "assistant:echo: mine");
+  assert.deepEqual(await eventually(() => userTexts(A), ["one", "bashtool:sleep 4;", "mine"]), ["one", "bashtool:sleep 4;", "mine"]);
+  assert.equal(sessionFiles("A").length, 1, "a clean hand-over leaves no copy");
+  assert.equal(sessionFiles("B").length, 1);
+});
+
+test("a turn on a device that went to sleep is continued on another; the sleeper stops when it wakes", { ...opts, timeout: 120_000 }, async () => {
+  await stopDaemon();
+  await startDaemon(join(caseDir, "data"), { PI_SYNC_LEASE_SECONDS: "3" });
+  const { A, B } = await handoff();
+  const running = A.prompt("bashtool:sleep 2;");
+  assert.deepEqual(await eventually(() => userTexts(B), ["one", "bashtool:sleep 2;"]), ["one", "bashtool:sleep 2;"]);
+  A.proc.kill("SIGSTOP"); // asleep: no heartbeat, no upload
+  assert.equal(await eventually(() => B.notes.some((note) => /stopped on A before it finished/.test(note)), true), true, B.notes.join("\n"));
+  await B.prompt("/sync continue");
+  const continued = await eventually(async () => (await userTexts(B)).length, 3);
+  assert.equal(continued, 3);
+  assert.match((await userTexts(B))[2], /^\(pi-sync\) The previous turn stopped before it finished \(it was running on A\)/);
+  assert.match(await eventually(async () => (await B.texts()).at(-1).slice(0, 25), "assistant:echo: (pi-sync)"), /^assistant:echo: \(pi-sync\)/);
+
+  A.proc.kill("SIGCONT"); // awake: its tool finished meanwhile, and the next step finds the conversation moved on
+  await running;
+  assert.ok(A.notes.some((note) => /continued this conversation while this device was away/.test(note)), A.notes.join("\n"));
+  assert.ok(!(await A.texts()).includes("assistant:echo: bashtool:sleep 2;"), "A made no further model call");
+  assert.deepEqual(await eventually(() => userTexts(A), await userTexts(B)), await userTexts(B), "A follows the conversation as B continued it");
+  assert.equal(await eventually(() => sessionFiles("A").length, 2), 2, "what A did after it fell asleep is kept as a copy");
 });
 
 test("idle model/thinking changes never wedge synchronization", { ...opts, timeout: 90_000 }, async () => {

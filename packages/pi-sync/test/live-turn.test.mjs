@@ -35,7 +35,7 @@ const until = async (check, what = "condition") => {
   for (const deadline = Date.now() + 10_000; Date.now() < deadline; await sleep(20)) if (await check()) return;
   assert.fail(`timed out waiting for ${what}`);
 };
-const msg = (id, parentId, role, content) => ({ type: "message", id, parentId, timestamp: T, message: { role, content } });
+const msg = (id, parentId, role, content, stopReason) => ({ type: "message", id, parentId, timestamp: T, message: { role, content, ...(stopReason ? { stopReason } : {}) } });
 const ids = (entries) => entries.map((entry) => entry.id);
 const toolCall = [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 600" } }];
 const envelope = (sessionId, entries) => ({ formatVersion: 1, sessionId, piSessionVersion: 3, createdAt: T, parentSessionId: null, headEntryId: entries.at(-1)?.id ?? "", title: "t", entries });
@@ -45,7 +45,12 @@ const refuse = (status, code, details) => json(status, { error: { code, message:
 
 /** pi-syncd's lease, append and read rules for one conversation. */
 function fakeServer(id, entries) {
-  const s = { entries: [...entries], version: 1, etag: "e1", lease: null, appends: [], refused: [], released: 0, down: false, reads: 0, slowRead: 0, relay: { registered: [], events: [], removed: 0, watchers: [] } };
+  const s = { entries: [...entries], version: 1, etag: "e1", lease: null, interrupted: null, tokens: 0, appends: [], refused: [], released: 0, down: false, reads: 0, slowRead: 0, relay: { registered: [], events: [], removed: 0, watchers: [] } };
+  // A lease that runs out instead of being released; a turn's is an interrupted turn.
+  s.expire = () => {
+    if (s.lease?.turn) s.interrupted = { device: s.lease.holder, at: T, startedAt: T };
+    s.lease = null;
+  };
   s.write = (added) => {
     s.entries.push(...added);
     s.etag = `e${++s.version}`;
@@ -74,7 +79,7 @@ function fakeServer(id, entries) {
       return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
     }
     if (route === "GET /v1/sessions") {
-      return json(200, { formatVersion: 1, sessions: [{ sessionId: id, title: "t", createdAt: T, headEntryId: s.entries.at(-1).id, etag: s.etag, leaseHolder: s.lease?.holder ?? null, leaseExpiresAt: null }] });
+      return json(200, { formatVersion: 1, sessions: [{ sessionId: id, title: "t", createdAt: T, headEntryId: s.entries.at(-1).id, etag: s.etag, leaseHolder: s.lease?.holder ?? null, leaseExpiresAt: null, ...(s.lease?.requestedBy ? { leaseRequestedBy: s.lease.requestedBy } : {}), ...(s.interrupted && !s.lease ? { interrupted: s.interrupted } : {}) }] });
     }
     if (route === "GET /") return json(200, answer(s.entries));
     if (route === "GET /entries") {
@@ -84,15 +89,22 @@ function fakeServer(id, entries) {
       return json(200, { ...answer(s.entries.slice(from)), from, complete: true, ...(from > 0 ? { prevId: s.entries[from - 1].id } : {}) });
     }
     if (route === "POST /lease") {
-      if (s.lease && s.lease.holder !== body.holder) return refuse(423, "active_lease", { holder: s.lease.holder });
-      s.lease = { holder: body.holder, token: `token-${s.version}-${s.released}` };
-      return json(200, { ...answer([]), lease: { ...s.lease, acquiredAt: T, expiresAt: T } });
+      if (s.lease && s.lease.holder !== body.holder && !body.takeOver) return refuse(423, "active_lease", { holder: s.lease.holder });
+      s.lease = { holder: body.holder, token: `token-${++s.tokens}`, turn: !!body.turn };
+      s.interrupted = null;
+      return json(200, { ...answer([]), lease: { holder: s.lease.holder, token: s.lease.token, acquiredAt: T, expiresAt: T } });
+    }
+    if (route === "POST /lease/request") {
+      if (!s.lease) return refuse(404, "lease_not_found");
+      s.lease.requestedBy = body.holder;
+      return json(202, { lease: { holder: s.lease.holder, acquiredAt: T, expiresAt: T } });
     }
     if (route === "POST /lease/renew") {
       if (token !== s.lease?.token) return refuse(423, "lease_invalid");
-      return json(200, { formatVersion: 1, etag: s.etag, lease: { holder: s.lease.holder, acquiredAt: T, expiresAt: T } });
+      return json(200, { formatVersion: 1, etag: s.etag, lease: { holder: s.lease.holder, acquiredAt: T, expiresAt: T, ...(s.lease.requestedBy ? { requestedBy: s.lease.requestedBy } : {}) } });
     }
     if (route === "DELETE /lease") {
+      if (s.releaseDown) throw new TypeError("fetch failed");
       if (token === s.lease?.token) {
         s.lease = null;
         s.released++;
@@ -107,6 +119,7 @@ function fakeServer(id, entries) {
       }
       s.write(body.entries);
       s.appends.push({ ids: ids(body.entries), at: Date.now() });
+      if (s.loseReply) { s.loseReply = false; throw new TypeError("fetch failed"); }
       return json(200, { formatVersion: 1, etag: s.etag, count: s.entries.length });
     }
     return refuse(404, "not_found"); // no /wait: the extension falls back to plain polling
@@ -117,7 +130,7 @@ function fakeServer(id, entries) {
 /** As much of a Pi host as the extension uses. Like Pi, re-opening a session loads the file into a new extension instance. */
 class Host {
   constructor(id, file) {
-    Object.assign(this, { id, file, entries: [], notes: [], statusLog: [], widgets: {}, editor: "", idle: true, thinking: false, opened: 0, sent: [], compacted: [], navigated: [], handlers: new Map(), commands: new Map() });
+    Object.assign(this, { id, file, entries: [], notes: [], statusLog: [], widgets: {}, editor: "", idle: true, thinking: false, opened: 0, sent: [], compacted: [], navigated: [], aborted: 0, answers: [], dialogs: [], handlers: new Map(), commands: new Map() });
     hosts.push(this);
   }
   get status() {
@@ -168,7 +181,13 @@ class Host {
         notify: (message) => host.notes.push(message),
         setStatus: (key, text) => { if (key === "pi-sync") host.statusLog.push(text); },
         setWidget: (key, lines) => { host.widgets[key] = lines; },
-        confirm: async () => false,
+        // Dialogs take queued answers (a function picks from the options); with none queued they are cancelled.
+        confirm: async (title) => (host.dialogs.push(title), !!host.answers.shift()),
+        select: async (title, options) => {
+          host.dialogs.push(title);
+          const answer = host.answers.shift();
+          return typeof answer === "function" ? answer(options) : answer;
+        },
         getEditorText: () => "",
         setEditorText: (text) => { host.editor = text; },
         theme: { fg: (_color, text) => text },
@@ -184,6 +203,8 @@ class Host {
         getLeafId: () => host.entries.at(-1)?.id ?? null,
       },
       isIdle: () => host.idle,
+      abort: () => { host.aborted++; },
+      sendUserMessage: async (content) => void host.sent.push(typeof content === "string" ? content : content[0].text),
       hasPendingMessages: () => false,
       waitForIdle: async () => {},
       compact: (options) => { host.compacted.push(options); },
@@ -452,4 +473,184 @@ test("a copy pi made of a synced session (opened by id from another folder) carr
   const forked = new Host("branch-1", branch);
   await forked.boot("resume");
   assert.equal(await store.get("branch-1"), undefined, "a fork from an earlier message stays its own session");
+});
+
+test("a device asked for the conversation stops its turn after the current step and hands it over", async () => {
+  const { host, server } = await device(first);
+  await host.boot();
+  await host.emit("input", { text: "go" });
+  host.idle = false;
+  await host.step(msg("u2", "a1", "user", "go"));
+  await host.step(msg("a2", "u2", "assistant", toolCall));
+  await host.emit("context", {});
+  assert.equal(host.aborted, 0, "a turn nobody asked for goes on");
+
+  server.lease.requestedBy = "there";
+  await until(() => host.status === "sync: handing over to there after this step", "the request to arrive with a renewal");
+  await host.step(msg("t2", "a2", "toolResult", [{ type: "text", text: "done" }]));
+  await host.emit("context", {});
+  assert.equal(host.aborted, 1, "the turn stops before its next model call");
+  assert.match(host.notes.join("\n"), /there asked to continue this conversation/);
+
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  assert.equal(server.lease, null, "the conversation is released for the device that asked");
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "u2", "a2", "t2"], "with every step it finished");
+  assert.equal(host.status, "sync: up to date");
+});
+
+test("a turn whose lease ran out while its device was away goes on only if nobody continued the conversation", async () => {
+  const { host, server } = await device(first);
+  await host.boot();
+  await host.emit("input", { text: "go" });
+  host.idle = false;
+  await host.step(msg("u2", "a1", "user", "go"));
+  await until(() => server.appends.length === 1, "the first step upload");
+
+  // Asleep: no renewals reach the server, then the lease runs out. Nobody continued, so the turn carries on here.
+  server.down = true;
+  await sleep(1_100);
+  await host.emit("context", {});
+  assert.equal(host.aborted, 0, "an unreachable server never stops the turn");
+  server.down = false;
+  server.expire();
+  assert.ok(server.interrupted, "the server reports the turn as interrupted");
+  await sleep(600);
+  await host.emit("context", {});
+  assert.equal(host.aborted, 0);
+  assert.equal(server.lease?.holder, "here", "the lease is taken again");
+  assert.equal(server.interrupted, null, "so the turn is no longer interrupted");
+  await host.step(msg("a2", "u2", "assistant", "echo: go", "stop"));
+  await until(() => server.appends.length === 2, "steps to upload under the new lease");
+
+  // Away again, and this time another device continued meanwhile: the turn stops here.
+  server.expire();
+  server.write([msg("x1", "a2", "user", "continued elsewhere")]);
+  await sleep(600); // a renewal finds the lease gone
+  await host.emit("context", {});
+  assert.equal(host.aborted, 1);
+  assert.equal(server.lease, null, "the lease taken to check is given back");
+  assert.match(host.notes.join("\n"), /Another device continued this conversation while this device was away/);
+
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "u2", "a2", "x1"], "nothing from here overwrites the other device's turn");
+  assert.equal(host.status, "sync: taken over elsewhere");
+});
+
+test("a turn stops when another device holds the conversation after this device was away", async () => {
+  const { host, server } = await device(first);
+  await host.boot();
+  await host.emit("input", { text: "go" });
+  host.idle = false;
+  server.lease = { holder: "there", token: "theirs", turn: true };
+  await sleep(600);
+  await host.emit("context", {});
+  assert.equal(host.aborted, 1);
+  assert.equal(server.lease.holder, "there");
+  assert.match(host.notes.join("\n"), /there continued this conversation while this device was away/);
+});
+
+test("a prompt for a conversation running elsewhere can ask that device to hand it over, then runs here", async () => {
+  const { host, server } = await device(first);
+  server.lease = { holder: "there", token: "theirs", turn: true };
+  await host.boot();
+  host.answers.push((options) => options.find((option) => option.startsWith("Ask there")));
+  const sent = host.emit("input", { text: "hi" });
+  await until(() => server.lease?.requestedBy === "here", "the hand-over request");
+  // The other device finishes its step, uploads it and lets go.
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", toolCall)]);
+  server.lease = null;
+  assert.deepEqual(await sent, { action: "handled" }, "the prompt waits for the catch-up");
+  await until(() => host.sent.includes("hi"), "the prompt to be sent after the catch-up");
+  assert.deepEqual(ids(host.entries.filter((entry) => entry.type === "message")), ["u1", "a1", "u2", "a2"]);
+
+  // A device that never answers can still be taken over, after asking.
+  server.lease = { holder: "there", token: "theirs2", turn: true };
+  host.answers.push((options) => options.find((option) => option.startsWith("Ask there")), true);
+  assert.deepEqual(await host.emit("input", { text: "again" }), { action: "continue" });
+  assert.equal(server.lease.holder, "here");
+  assert.match(host.dialogs.at(-1), /there has not handed over/);
+});
+
+test("/sync continue picks up a turn that stopped on another device, and only catches up after a finished one", async () => {
+  const { host, server } = await device(first);
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", toolCall), msg("t2", "a2", "toolResult", [{ type: "text", text: "done" }])]);
+  server.interrupted = { device: "there", at: T, startedAt: T };
+  await host.boot();
+  await until(() => host.entries.some((entry) => entry.id === "t2"), "the catch-up");
+  await until(() => host.notes.some((note) => /stopped on there before it finished/.test(note)), "the notice");
+  await until(() => host.status === "sync: stopped on there (/sync continue)", "the status");
+
+  await host.commands.get("sync").handler("continue", host.ctx);
+  assert.equal(host.sent.length, 1);
+  assert.match(host.sent[0], /^\(pi-sync\) The previous turn stopped before it finished \(it was running on there\)/);
+  assert.equal(host.notes.filter((note) => /stopped on there/.test(note)).length, 1, "the notice shows once");
+
+  // Once the turn finished there is nothing to continue: /sync continue only brings the conversation here.
+  server.interrupted = null;
+  server.write([msg("a3", "t2", "assistant", "echo: done", "stop")]);
+  await host.commands.get("sync").handler("continue", host.ctx);
+  await until(() => host.entries.some((entry) => entry.id === "a3"), "the second catch-up");
+  await until(() => host.notes.some((note) => /last turn had finished/.test(note)), "the finished notice");
+  assert.equal(host.sent.length, 1);
+});
+
+test("/sync continue on a copy that is behind catches up first, then continues in the re-opened session", async () => {
+  const { host, server } = await device(first);
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", toolCall)]);
+  server.interrupted = { device: "there", at: T, startedAt: T };
+  host.idle = false; // keeps the background poll from catching up first
+  await host.boot();
+  await host.commands.get("sync").handler("continue", host.ctx);
+  assert.deepEqual(ids(host.entries.filter((entry) => entry.type === "message")), ["u1", "a1", "u2", "a2"]);
+  await until(() => host.sent.length === 1, "the continue prompt in the re-opened session");
+  assert.match(host.sent[0], /\(it was running on there\)/);
+});
+
+test("a step upload whose answer was lost does not read as another device's turn after a sleep", async () => {
+  const { host, server } = await device(first);
+  await host.boot();
+  await host.emit("input", { text: "go" });
+  host.idle = false;
+  server.loseReply = true;
+  await host.step(msg("u2", "a1", "user", "go"));
+  await until(() => server.appends.length === 1, "the upload the server kept");
+  server.expire();
+  await sleep(600);
+  await host.emit("context", {});
+  assert.equal(host.aborted, 0, "the server holds nothing this copy lacks");
+  assert.equal(server.lease?.holder, "here");
+  await host.step(msg("a2", "u2", "assistant", "echo: go", "stop"));
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  assert.deepEqual(ids(server.entries), ["u1", "a1", "u2", "a2"]);
+  assert.equal(host.status, "sync: up to date");
+});
+
+test("a turn whose release did not get through releases its lease once the server answers", async () => {
+  const { host, server, binding } = await device(first);
+  await host.boot();
+  await host.emit("input", { text: "go" });
+  host.idle = false;
+  await host.step(msg("u2", "a1", "user", "go"));
+  await host.step(msg("a2", "u2", "assistant", "echo: go", "stop"));
+  server.releaseDown = true;
+  host.idle = true;
+  await host.emit("agent_settled", {});
+  assert.equal(server.lease?.holder, "here", "the release did not get through");
+  assert.equal((await binding()).leaseToken, server.lease.token, "its token is kept");
+  server.releaseDown = false;
+  await until(async () => server.lease === null && (await binding()).leaseToken === undefined, "the poll to release it, before it could expire into an interrupted turn");
+});
+
+test("/sync continue interrupted (pi-web's automatic continuation) never asks another device to hand over", async () => {
+  const { host, server } = await device(first);
+  server.lease = { holder: "there", token: "theirs", turn: true };
+  await host.boot();
+  assert.deepEqual(await host.commands.get("sync").handler("continue interrupted", host.ctx), { outcome: "unchanged", sessionId: host.id });
+  assert.equal(server.lease.requestedBy, undefined);
+  server.lease = null;
+  assert.deepEqual(await host.commands.get("sync").handler("continue interrupted", host.ctx), { outcome: "unchanged", sessionId: host.id }, "nothing stopped");
+  assert.deepEqual(host.sent, []);
 });

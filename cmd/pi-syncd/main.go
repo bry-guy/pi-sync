@@ -31,7 +31,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize store: %v", err)
 	}
-	leases := lease.New(lease.RealClock{}, lease.DefaultExpiry)
+	expiry := lease.DefaultExpiry
+	// Tests only: a short expiry lets an end-to-end test see a turn interrupted without waiting two minutes.
+	if seconds, err := strconv.Atoi(os.Getenv("PI_SYNC_LEASE_SECONDS")); err == nil && seconds >= 2 {
+		expiry = time.Duration(seconds) * time.Second
+	}
+	leases := lease.New(lease.RealClock{}, expiry)
 	retention, err := retentionFromEnv(os.Getenv("PI_SYNC_RETENTION_DAYS"))
 	if err != nil {
 		log.Fatalf("PI_SYNC_RETENTION_DAYS: %v", err)

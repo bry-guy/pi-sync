@@ -63,6 +63,7 @@ conversation out of `allSessions`.
   it) and rejects when no server is configured or it cannot be reached;
   `open(ctx, sessionId, title?)` does what `/sync open <id>` does. pi-projects
   uses it to show a project's conversations from other devices in `/project`.
+- `/sync continue` makes this device run the conversation (see below).
 - `/sync status`, `/sync refresh`, and `/sync detach` inspect, force-refresh,
   or stop syncing on this device. Detaching leaves the server copy unchanged.
 - `/sync attach` on a detached conversation syncs it again. If no other device
@@ -74,10 +75,24 @@ conversation out of `allSessions`.
 Once a conversation is shared, synchronization runs in the background:
 
 - Each prompt holds the conversation's lease only for that turn, so a second
-  device is told which device is running it. Its prompt is put back in the
-  editor rather than lost. If the other device is asleep or stuck mid-turn,
-  you can confirm a take-over; whatever that device was still writing is kept
-  there as a separate copy.
+  device is told which device is running it. You can ask that device to hand
+  the conversation over: it stops after its current step (before its next
+  model call), uploads what it did and lets go, then your prompt runs here.
+  If it does not answer (asleep, stuck, or in a long step), you can take it
+  over instead; whatever that device was still writing is kept there as a
+  separate copy. Cancel puts the prompt back in the editor.
+- A turn whose device went to sleep, lost its connection or crashed is
+  reported as stopped once its lease runs out (about two minutes): other
+  devices show “stopped on <device>”, and `/sync continue` picks the turn up
+  there. It catches the conversation and its code up, then asks the model to
+  continue from where the turn stopped. `/sync continue` on a conversation
+  still running elsewhere asks that device to hand it over first; on one
+  whose last turn finished it only catches up.
+- A device that wakes up mid-turn checks before its next model call. If
+  nobody continued the conversation meanwhile, its turn goes on; if someone
+  did, its turn stops there and what it did since is kept as a separate
+  copy. While the server cannot be reached, the turn goes on and uploads
+  later.
 - The conversation is uploaded when a turn ends, and while it runs: each
   finished step (a message, a tool call and its result) goes up within about
   15 seconds, under the same lease. A step upload that fails is skipped

@@ -621,3 +621,77 @@ func TestTokenRequiredExceptHealth(t *testing.T) {
 		t.Fatalf("sessions with token: %d", got)
 	}
 }
+
+func TestHTTPInterruptedTurnAndHandoffRequest(t *testing.T) {
+	filesystem, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := httptest.NewServer(New(filesystem, lease.New(nil, 300*time.Millisecond)))
+	defer router.Close()
+	call := func(method, path string, body any, headers map[string]string) (int, map[string]any) {
+		data, _ := json.Marshal(body)
+		request, _ := http.NewRequest(method, router.URL+path, bytes.NewReader(data))
+		request.Header.Set("Content-Type", "application/json")
+		for key, value := range headers {
+			request.Header.Set(key, value)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var decoded map[string]any
+		_ = json.NewDecoder(response.Body).Decode(&decoded)
+		return response.StatusCode, decoded
+	}
+	listed := func() map[string]any {
+		_, list := call("GET", "/v1/sessions", nil, nil)
+		return list["sessions"].([]any)[0].(map[string]any)
+	}
+	if status, _ := call("POST", "/v1/sessions", apiEnvelope(), nil); status != http.StatusCreated && status != http.StatusOK {
+		t.Fatalf("create %d", status)
+	}
+	if status, _ := call("POST", "/v1/sessions/session-1/lease/request", map[string]any{"holder": "web"}, nil); status != http.StatusNotFound {
+		t.Fatalf("request without a holder: %d", status)
+	}
+
+	// A turn's lease that runs out is an interrupted turn until someone takes the conversation.
+	if status, _ := call("POST", "/v1/sessions/session-1/lease?entries=none", map[string]any{"holder": "laptop", "turn": true}, nil); status != http.StatusOK {
+		t.Fatalf("acquire: %d", status)
+	}
+	time.Sleep(400 * time.Millisecond)
+	item := listed()
+	stopped, ok := item["interrupted"].(map[string]any)
+	if !ok || stopped["device"] != "laptop" || item["leaseHolder"] != nil {
+		t.Fatalf("interrupted turn not listed: %v", item)
+	}
+
+	// The next device picks it up; a request to it reaches its renewals and the list.
+	status, acquired := call("POST", "/v1/sessions/session-1/lease?entries=none", map[string]any{"holder": "web", "turn": true}, nil)
+	if status != http.StatusOK {
+		t.Fatalf("acquire after interruption: %d", status)
+	}
+	if _, ok := listed()["interrupted"]; ok {
+		t.Fatal("acquiring did not clear the interruption")
+	}
+	token := acquired["lease"].(map[string]any)["token"].(string)
+	if status, requested := call("POST", "/v1/sessions/session-1/lease/request", map[string]any{"holder": "laptop"}, nil); status != http.StatusAccepted || requested["lease"].(map[string]any)["holder"] != "web" {
+		t.Fatalf("request: %d %v", status, requested)
+	}
+	status, renewed := call("POST", "/v1/sessions/session-1/lease/renew", nil, map[string]string{"X-Pi-Sync-Lease": token})
+	if status != http.StatusOK || renewed["lease"].(map[string]any)["requestedBy"] != "laptop" {
+		t.Fatalf("renew: %d %v", status, renewed)
+	}
+	if item := listed(); item["leaseRequestedBy"] != "laptop" {
+		t.Fatalf("list: %v", item)
+	}
+	// Released by the holder: no interruption.
+	if status, _ := call("DELETE", "/v1/sessions/session-1/lease", nil, map[string]string{"X-Pi-Sync-Lease": token}); status != http.StatusNoContent {
+		t.Fatalf("release: %d", status)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if item := listed(); item["interrupted"] != nil || item["leaseHolder"] != nil {
+		t.Fatalf("a released turn is not interrupted: %v", item)
+	}
+}

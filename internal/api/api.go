@@ -222,6 +222,13 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.renew(w, r, id)
+	case "lease/request":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			s.writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method is not supported", nil)
+			return
+		}
+		s.requestHandoff(w, r, id)
 	default:
 		s.writeError(w, http.StatusNotFound, "not_found", "resource not found", nil)
 	}
@@ -232,6 +239,7 @@ func (s *Server) acquire(w http.ResponseWriter, r *http.Request, id string) {
 		Holder     string  `json:"holder"`
 		Repository *string `json:"repository"`
 		TakeOver   bool    `json:"takeOver"`
+		Turn       bool    `json:"turn"`
 	}
 	if !s.readJSON(w, r, &request) {
 		return
@@ -258,11 +266,7 @@ func (s *Server) acquire(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 	}
-	acquire := s.leases.Acquire
-	if request.TakeOver {
-		acquire = s.leases.TakeOver
-	}
-	current, err := acquire(id, request.Holder)
+	current, err := s.leases.AcquireWith(id, request.Holder, lease.Options{TakeOver: request.TakeOver, Turn: request.Turn})
 	if err != nil {
 		if lease.IsActive(err) {
 			s.writeError(w, http.StatusLocked, "active_lease", "session is currently leased", map[string]any{
@@ -501,6 +505,27 @@ func (s *Server) renew(w http.ResponseWriter, r *http.Request, id string) {
 	})
 }
 
+// requestHandoff asks the device running the conversation to stop at its next step and release it. The holder
+// sees the request when it next renews; the requester then acquires as usual. No lease: nothing to ask.
+func (s *Server) requestHandoff(w http.ResponseWriter, r *http.Request, id string) {
+	var request struct {
+		Holder string `json:"holder"`
+	}
+	if !s.readJSON(w, r, &request) {
+		return
+	}
+	if len(request.Holder) > maxHolderLen || strings.ContainsAny(request.Holder, "\r\n\x00") {
+		s.writeError(w, http.StatusBadRequest, "invalid_holder", "holder label is invalid", nil)
+		return
+	}
+	current, err := s.leases.Request(id, request.Holder)
+	if err != nil {
+		s.writeError(w, http.StatusNotFound, "lease_not_found", "nobody holds this conversation", nil)
+		return
+	}
+	s.writeJSON(w, http.StatusAccepted, map[string]any{"lease": leaseJSON(current, false)})
+}
+
 func (s *Server) release(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodDelete {
 		w.Header().Set("Allow", "DELETE")
@@ -664,33 +689,42 @@ func (s *Server) metadata(record store.Record) metadata {
 	if current, ok := s.leases.Current(record.Envelope.SessionID); ok {
 		value.LeaseHolder = &current.Holder
 		value.LeaseExpiresAt = &current.ExpiresAt
+		value.LeaseRequestedBy = current.RequestedBy
+	} else if stopped, ok := s.leases.Interrupted(record.Envelope.SessionID); ok {
+		value.Interrupted = &stopped
 	}
 	return value
 }
 
 type metadata struct {
-	SessionID      string             `json:"sessionId"`
-	Title          string             `json:"title"`
-	CreatedAt      string             `json:"createdAt"`
-	HeadEntryID    string             `json:"headEntryId"`
-	ETag           string             `json:"etag"`
-	LeaseHolder    *string            `json:"leaseHolder"`
-	LeaseExpiresAt *time.Time         `json:"leaseExpiresAt"`
-	UpdatedAt      *time.Time         `json:"updatedAt,omitempty"`
-	Workspace      *session.Workspace `json:"workspace,omitempty"`
-	Project        string             `json:"project,omitempty"`
-	Devices        []store.Device     `json:"devices,omitempty"`
+	SessionID      string     `json:"sessionId"`
+	Title          string     `json:"title"`
+	CreatedAt      string     `json:"createdAt"`
+	HeadEntryID    string     `json:"headEntryId"`
+	ETag           string     `json:"etag"`
+	LeaseHolder    *string    `json:"leaseHolder"`
+	LeaseExpiresAt *time.Time `json:"leaseExpiresAt"`
+	// LeaseRequestedBy names a device waiting for the holder to hand the conversation over.
+	LeaseRequestedBy string `json:"leaseRequestedBy,omitempty"`
+	// Interrupted is a turn that stopped without finishing (its device slept or went offline) and that nobody
+	// picked up since; only reported while no lease is held.
+	Interrupted *lease.Interruption `json:"interrupted,omitempty"`
+	UpdatedAt   *time.Time          `json:"updatedAt,omitempty"`
+	Workspace   *session.Workspace  `json:"workspace,omitempty"`
+	Project     string              `json:"project,omitempty"`
+	Devices     []store.Device      `json:"devices,omitempty"`
 }
 
 type leaseResponse struct {
-	Token      string    `json:"token,omitempty"`
-	Holder     string    `json:"holder"`
-	AcquiredAt time.Time `json:"acquiredAt"`
-	ExpiresAt  time.Time `json:"expiresAt"`
+	Token       string    `json:"token,omitempty"`
+	Holder      string    `json:"holder"`
+	AcquiredAt  time.Time `json:"acquiredAt"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+	RequestedBy string    `json:"requestedBy,omitempty"`
 }
 
 func leaseJSON(value lease.Lease, includeToken bool) leaseResponse {
-	response := leaseResponse{Holder: value.Holder, AcquiredAt: value.AcquiredAt, ExpiresAt: value.ExpiresAt}
+	response := leaseResponse{Holder: value.Holder, AcquiredAt: value.AcquiredAt, ExpiresAt: value.ExpiresAt, RequestedBy: value.RequestedBy}
 	if includeToken {
 		response.Token = value.Token
 	}
@@ -725,6 +759,9 @@ func parseSessionPath(path string) (string, string, bool) {
 	}
 	if len(parts) == 3 && parts[1] == "lease" && parts[2] == "renew" {
 		return id, "lease/renew", true
+	}
+	if len(parts) == 3 && parts[1] == "lease" && parts[2] == "request" {
+		return id, "lease/request", true
 	}
 	return "", "", false
 }

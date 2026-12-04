@@ -49,6 +49,16 @@ export interface SessionMetadata {
   project?: string;
   /** Clients that have used the conversation, most recent first (servers before 0.1.8 omit it). */
   devices?: { label: string; lastSeen: string }[];
+  /** A device waiting for the holder to hand the conversation over. */
+  leaseRequestedBy?: string;
+  /** A turn whose device vanished before it finished (its lease ran out); listed until someone picks it up. */
+  interrupted?: Interruption;
+}
+
+export interface Interruption {
+  device: string;
+  at: string;
+  startedAt: string;
 }
 
 export interface Lease {
@@ -56,6 +66,8 @@ export interface Lease {
   holder: string;
   acquiredAt: string;
   expiresAt: string;
+  /** A device that asked this holder to stop at its next step and release. */
+  requestedBy?: string;
 }
 
 export interface SessionListResponse {
@@ -273,7 +285,13 @@ export function validateMetadata(value: unknown): SessionMetadata {
     : undefined;
   // An unreadable project only loses grouping, so it is dropped rather than failing the list.
   const project = typeof value.project === "string" && safeId.test(value.project) ? value.project : undefined;
-  return { sessionId, title, createdAt, headEntryId, etag, leaseHolder, leaseExpiresAt, ...(updatedAt ? { updatedAt } : {}), ...(devices ? { devices } : {}), ...(project ? { project } : {}), workspace: validateWorkspace(value.workspace) };
+  // Both are hints for the user, so unreadable values are dropped rather than failing the list.
+  const leaseRequestedBy = typeof value.leaseRequestedBy === "string" && value.leaseRequestedBy && value.leaseRequestedBy.length <= 128 ? value.leaseRequestedBy : undefined;
+  const stopped = value.interrupted;
+  const interrupted = isObject(stopped) && typeof stopped.device === "string" && stopped.device.length <= 128 && typeof stopped.at === "string" && !Number.isNaN(Date.parse(stopped.at)) && typeof stopped.startedAt === "string"
+    ? { device: stopped.device, at: stopped.at, startedAt: stopped.startedAt }
+    : undefined;
+  return { sessionId, title, createdAt, headEntryId, etag, leaseHolder, leaseExpiresAt, ...(updatedAt ? { updatedAt } : {}), ...(devices ? { devices } : {}), ...(project ? { project } : {}), ...(leaseRequestedBy ? { leaseRequestedBy } : {}), ...(interrupted ? { interrupted } : {}), workspace: validateWorkspace(value.workspace) };
 }
 
 export function validateSessionResponse(value: unknown, options: { partial?: boolean } = {}): SessionResponse {
@@ -300,7 +318,8 @@ export function validateLease(value: unknown, requireToken: boolean): Lease {
   const holder = stringField(value.holder, "lease.holder", 128);
   const acquiredAt = timestamp(value.acquiredAt, "lease.acquiredAt");
   const expiresAt = timestamp(value.expiresAt, "lease.expiresAt");
-  return { ...(token ? { token } : {}), holder, acquiredAt, expiresAt };
+  const requestedBy = typeof value.requestedBy === "string" && value.requestedBy ? value.requestedBy.slice(0, 128) : undefined;
+  return { ...(token ? { token } : {}), holder, acquiredAt, expiresAt, ...(requestedBy ? { requestedBy } : {}) };
 }
 
 export function stableEnvelopeFingerprint(envelope: SessionEnvelope): string {

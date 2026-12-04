@@ -770,12 +770,13 @@ func (r *Relay) publishLocked(msg sseMessage) {
 	msg.id = r.epoch + "-" + strconv.FormatUint(r.lastN, 10)
 	r.replay = append(r.replay, replayEntry{n: r.lastN, msg: msg})
 	r.replayBytes += len(msg.data)
-	drop := 0
-	for len(r.replay)-drop > replayMaxEvents || (r.replayBytes > replayMaxBytes && len(r.replay)-drop > 1) {
-		r.replayBytes -= len(r.replay[drop].msg.data)
-		drop++
-	}
-	if drop > 0 {
+	if len(r.replay) > replayMaxEvents || r.replayBytes > replayMaxBytes {
+		// Down to three quarters at once, so the copy below happens once per thousand events, not on every one.
+		drop := 0
+		for len(r.replay)-drop > replayMaxEvents*3/4 || (r.replayBytes > replayMaxBytes*3/4 && len(r.replay)-drop > 1) {
+			r.replayBytes -= len(r.replay[drop].msg.data)
+			drop++
+		}
 		r.replay = append(r.replay[:0:0], r.replay[drop:]...)
 	}
 	r.fanoutLocked(msg)

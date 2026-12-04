@@ -593,3 +593,15 @@ test("/sync continue picks up a turn that stopped on another device, and only ca
   await until(() => host.notes.some((note) => /last turn had finished/.test(note)), "the finished notice");
   assert.equal(host.sent.length, 1);
 });
+
+test("/sync continue on a copy that is behind catches up first, then continues in the re-opened session", async () => {
+  const { host, server } = await device(first);
+  server.write([msg("u2", "a1", "user", "go"), msg("a2", "u2", "assistant", toolCall)]);
+  server.interrupted = { device: "there", at: T, startedAt: T };
+  host.idle = false; // keeps the background poll from catching up first
+  await host.boot();
+  await host.commands.get("sync").handler("continue", host.ctx);
+  assert.deepEqual(ids(host.entries.filter((entry) => entry.type === "message")), ["u1", "a1", "u2", "a2"]);
+  await until(() => host.sent.length === 1, "the continue prompt in the re-opened session");
+  assert.match(host.sent[0], /\(it was running on there\)/);
+});

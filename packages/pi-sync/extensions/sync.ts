@@ -1408,6 +1408,9 @@ export default function syncExtension(pi: ExtensionAPI) {
           replacement.compact(replay.compact);
         } else if (replay?.resume && !turnUnfinished(replacement.sessionManager.getBranch() as PiEntry[])) {
           replacement.ui.notify(FINISHED_MESSAGE, "info");
+        } else if (replay?.resume) {
+          // /sync continue returns once the turn has started: hosts such as pi-web call it as a request.
+          void replacement.sendUserMessage(replay.text).catch(() => undefined);
         } else if (replay) {
           const content = replay.images?.length ? [{ type: "text" as const, text: replay.text }, ...(replay.images as any[])] : replay.text;
           await replacement.sendUserMessage(content as any);

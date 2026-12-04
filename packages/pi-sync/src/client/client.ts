@@ -193,13 +193,16 @@ export class SyncClient {
     return this.sessionRequest("/v1/sessions", "POST", envelope, options);
   }
 
-  /** `takeOver` replaces another device's lease; its later upload is refused. */
-  async acquire(sessionId: string, holder: string, options: RepositoryRequestOptions & { takeOver?: boolean; metadataOnly?: boolean } = {}): Promise<AcquireResponse> {
+  /**
+   * `takeOver` replaces another device's lease; its later upload is refused. `turn` marks a lease held for a running
+   * turn, so the server reports the conversation as interrupted if the lease runs out instead of being released.
+   */
+  async acquire(sessionId: string, holder: string, options: RepositoryRequestOptions & { takeOver?: boolean; metadataOnly?: boolean; turn?: boolean } = {}): Promise<AcquireResponse> {
     // metadataOnly skips the entries; servers that predate appends ignore it and send them anyway.
     const value = await this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/lease${options.metadataOnly ? "?entries=none" : ""}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ holder, ...(options.repository === undefined ? {} : { repository: options.repository || "none" }), ...(options.takeOver ? { takeOver: true } : {}) }),
+      body: JSON.stringify({ holder, ...(options.repository === undefined ? {} : { repository: options.repository || "none" }), ...(options.takeOver ? { takeOver: true } : {}), ...(options.turn ? { turn: true } : {}) }),
     }, options);
     try {
       if (!isRecord(value)) throw new Error("object expected");
@@ -232,6 +235,24 @@ export class SyncClient {
       ...this.leaseHeaders(token),
       "If-Match": etag,
     });
+  }
+
+  /**
+   * Asks the device holding the conversation to stop at its next step and release it. Resolves false when nobody
+   * holds it; servers without hand-over answer 404 too, so callers fall back to waiting or taking over.
+   */
+  async requestHandover(sessionId: string, holder: string, options: RequestOptions = {}): Promise<boolean> {
+    try {
+      await this.request(`/v1/sessions/${encodeURIComponent(sessionId)}/lease/request`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ holder }),
+      }, options);
+      return true;
+    } catch (error) {
+      if (error instanceof SyncClientError && (error.status === 404 || error.code === "lease_not_found" || error.code === "not_found")) return false;
+      throw error;
+    }
   }
 
   async release(sessionId: string, token: string, options: RequestOptions = {}): Promise<void> {

@@ -28,6 +28,13 @@ export interface NormalizeOptions {
  * Model and thinking choices belong to each device, so they are never shared. The entries stay as placeholders with
  * the same id and parent: the server copy keeps the local file's shape, which counts and appends rely on.
  */
+/** Whether the last turn on this branch stopped before its final answer (interrupted, aborted or failed mid-way). */
+export function turnUnfinished(branch: readonly PiEntry[]): boolean {
+  const last = [...branch].reverse().find((entry) => entry.type === "message") as { message?: { role?: string; stopReason?: string } } | undefined;
+  if (!last?.message) return false;
+  return last.message.role !== "assistant" || last.message.stopReason !== "stop";
+}
+
 export function withoutLocalSettings(entries: PiEntry[]): PiEntry[] {
   return entries.map((entry) =>
     entry.type === "model_change" || entry.type === "thinking_level_change"

@@ -38,6 +38,19 @@ type Lease struct {
 	Turn bool `json:"turn,omitempty"`
 	// RequestedBy names a device that asked the holder to stop at its next step and hand the conversation over.
 	RequestedBy string `json:"requestedBy,omitempty"`
+	requestedAt time.Time
+}
+
+// requestTTL bounds a hand-over request: a requester waits less than this, then gives up or takes over, and a
+// request it gave up on must not stop the holder's turn later.
+const requestTTL = 2 * time.Minute
+
+// asked drops a request older than requestTTL from a copy of the lease.
+func asked(value Lease, now time.Time) Lease {
+	if value.RequestedBy != "" && now.Sub(value.requestedAt) > requestTTL {
+		value.RequestedBy = ""
+	}
+	return value
 }
 
 // Interruption is a turn whose lease expired instead of being released: the device running it went to sleep, lost
@@ -121,6 +134,7 @@ func (r *Registry) Request(sessionID, by string) (Lease, error) {
 		return Lease{}, ErrNotFound
 	}
 	current.RequestedBy = sanitizeHolder(by)
+	current.requestedAt = r.clock.Now()
 	r.leases[sessionID] = current
 	return current, nil
 }
@@ -147,7 +161,7 @@ func (r *Registry) Renew(sessionID, token string) (Lease, error) {
 	}
 	current.ExpiresAt = now.Add(r.duration)
 	r.leases[sessionID] = current
-	return current, nil
+	return asked(current, now), nil
 }
 
 func (r *Registry) Release(sessionID, token string) error {
@@ -172,9 +186,10 @@ func (r *Registry) Release(sessionID, token string) error {
 func (r *Registry) Current(sessionID string) (Lease, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.removeExpiredLocked(r.clock.Now())
+	now := r.clock.Now()
+	r.removeExpiredLocked(now)
 	lease, ok := r.leases[sessionID]
-	return lease, ok
+	return asked(lease, now), ok
 }
 
 func (r *Registry) Reset() {

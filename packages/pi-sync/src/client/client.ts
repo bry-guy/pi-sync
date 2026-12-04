@@ -239,7 +239,7 @@ export class SyncClient {
 
   /**
    * Asks the device holding the conversation to stop at its next step and release it. Resolves false when nobody
-   * holds it; servers without hand-over answer 404 too, so callers fall back to waiting or taking over.
+   * holds it; rejects on servers without hand-over (not_found), so callers fall back to taking over.
    */
   async requestHandover(sessionId: string, holder: string, options: RequestOptions = {}): Promise<boolean> {
     try {
@@ -250,7 +250,8 @@ export class SyncClient {
       }, options);
       return true;
     } catch (error) {
-      if (error instanceof SyncClientError && (error.status === 404 || error.code === "lease_not_found" || error.code === "not_found")) return false;
+      // A server without hand-over answers not_found for the route: that is not "nobody holds it".
+      if (error instanceof SyncClientError && error.code === "lease_not_found") return false;
       throw error;
     }
   }

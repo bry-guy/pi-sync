@@ -127,6 +127,19 @@ func TestRequestReachesTheHolder(t *testing.T) {
 	if err != nil || renewed.RequestedBy != "web" {
 		t.Fatalf("Renew() = %+v, %v; want requestedBy web", renewed, err)
 	}
+	// A request the requester gave up on stops mattering.
+	for i := 0; i < 25; i++ {
+		clock.now = clock.now.Add(5 * time.Second)
+		if _, err := registry.Renew("turn", held.Token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if renewed, _ := registry.Renew("turn", held.Token); renewed.RequestedBy != "" {
+		t.Fatalf("a request older than %v is still reported: %+v", requestTTL, renewed)
+	}
+	if current, _ := registry.Current("turn"); current.RequestedBy != "" {
+		t.Fatal("Current() reports a stale request")
+	}
 	if err := registry.Release("turn", held.Token); err != nil {
 		t.Fatal(err)
 	}

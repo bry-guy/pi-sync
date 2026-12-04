@@ -7,6 +7,9 @@ function startMockRelay() {
   let registered = null;
   let unregistered = false;
   const receivedEvents = [];
+  const batches = [];
+  // What reached the relay, in order: "events" or "reply:<reqId>".
+  const arrivals = [];
   const replies = new Map();
   let pendingCommands = [];
   let waitResolve = null;
@@ -33,11 +36,14 @@ function startMockRelay() {
     }
     if (req.method === "POST" && url.pathname === "/v1/remote/host/events") {
       receivedEvents.push(...(body.events || []));
+      batches.push(body);
+      arrivals.push("events");
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
       return;
     }
     if (req.method === "POST" && url.pathname === "/v1/remote/host/reply") {
       replies.set(body.reqId, body);
+      arrivals.push(`reply:${body.reqId}`);
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
       return;
     }
@@ -72,6 +78,8 @@ function startMockRelay() {
         get registered() { return registered; },
         get unregistered() { return unregistered; },
         receivedEvents,
+        batches,
+        arrivals,
         replies,
         enqueue(cmd) {
           pendingCommands.push(cmd);
@@ -122,7 +130,7 @@ test("RemoteHost registers, deduplicates messages by clientMessageId, streams ev
 
     for (let i = 0; i < 50 && relay.replies.size < 5; i++) await new Promise((r) => setTimeout(r, 20));
     assert.equal(relay.replies.get("r1")?.status, 200);
-    assert.deepEqual(relay.replies.get("r1")?.body, { entries: [{ id: "e1" }] });
+    assert.deepEqual(relay.replies.get("r1")?.body, { entries: [{ id: "e1" }], epoch: host.epoch, seq: 0 });
     assert.equal(messages.length, 1, "duplicate clientMessageId must only dispatch once");
     assert.equal(relay.replies.get("r3")?.body?.duplicate, true);
     assert.equal(stopped, 1);
@@ -139,4 +147,54 @@ test("RemoteHost registers, deduplicates messages by clientMessageId, streams ev
     await relay.close();
   }
   assert.equal(relay.unregistered, true);
+});
+
+test("RemoteHost numbers its events and a transcript names the last one it holds", async () => {
+  const relay = await startMockRelay();
+  let pushedBeforeBuild = 0;
+  const host = new RemoteHost({
+    baseUrl: relay.url,
+    token: "sync-tok",
+    pollWaitSec: 1,
+    flushMs: 1_000,
+    meta: { sessionId: "s-seq", device: "macbook", cwd: "/w", streaming: true },
+    handlers: {
+      onTranscript: () => ({ status: 200, body: { entries: [], streamingMessage: host.streamingMessage() ?? null } }),
+      onMessage: () => ({ status: 200, body: {} }),
+      onStop: () => ({ status: 200, body: {} }),
+      onAnswerQuestion: () => ({ status: 200, body: {} }),
+    },
+  });
+  host.start();
+  try {
+    for (let i = 0; i < 40 && !relay.registered; i++) await new Promise((r) => setTimeout(r, 15));
+    host.pushEvent({ type: "turn_start" });
+    host.pushEvent({ type: "message_start", role: "assistant", parentId: "u1" });
+    host.pushEvent({ type: "text_delta", delta: "Hel" });
+    host.pushEvent({ type: "thinking_delta", delta: "hmm" });
+    // A delta waits for the flush timer (1s here); the transcript must still go out after it.
+    host.pushEvent({ type: "text_delta", delta: "lo" });
+    pushedBeforeBuild = 5;
+    relay.enqueue({ reqId: "t1", sessionId: "s-seq", type: "transcript" });
+    for (let i = 0; i < 60 && !relay.replies.has("t1"); i++) await new Promise((r) => setTimeout(r, 15));
+
+    const reply = relay.replies.get("t1")?.body;
+    assert.equal(reply.epoch, host.epoch);
+    assert.equal(reply.seq, pushedBeforeBuild);
+    assert.deepEqual(reply.streamingMessage, { seq: 2, parentId: "u1", text: "Hello", thinking: "hmm", ended: false });
+    assert.deepEqual(relay.receivedEvents.map((e) => e.seq), [1, 2, 3, 4, 5]);
+    assert.ok(relay.batches.every((b) => b.epoch === host.epoch));
+    // Every event the transcript holds reached the relay before the transcript did.
+    assert.ok(relay.arrivals.indexOf("reply:t1") > relay.arrivals.lastIndexOf("events"));
+
+    host.pushEvent({ type: "message_end", role: "assistant" });
+    assert.equal(host.streamingMessage()?.ended, true);
+    host.pushEvent({ type: "turn_end", ok: true });
+    assert.equal(host.streamingMessage(), undefined);
+    await host.flush();
+    assert.deepEqual(relay.receivedEvents.map((e) => e.seq), [1, 2, 3, 4, 5, 6, 7]);
+  } finally {
+    await host.stop();
+    await relay.close();
+  }
 });

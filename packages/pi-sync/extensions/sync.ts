@@ -106,7 +106,10 @@ type LiveView = { abort: AbortController; text: string; fresh: boolean; tool?: s
 const liveViews = ((shared as { liveViews?: Map<string, LiveView> }).liveViews ??= new Map<string, LiveView>());
 const LIVE_TEXT_MAX = 4_000;
 
-/** Reads one conversation's watch-only event stream into a view. Nothing is replayed, and every failure is silent. */
+/**
+ * Reads one conversation's watch-only event stream into a view. A reconnect resumes after the last event read; when the
+ * relay cannot replay what was missed, the text starts over. Every failure is silent.
+ */
 function watchLive(url: string, id: string): LiveView {
   const existing = liveViews.get(id);
   if (existing) return existing;
@@ -123,10 +126,13 @@ function watchLive(url: string, id: string): LiveView {
     else if (event?.type === "tool_end") view.tool = undefined;
     else if (event?.type === "turn_start" || event?.type === "turn_end") Object.assign(view, { text: "", fresh: false, tool: undefined });
   };
+  let lastId = "";
   void (async () => {
     while (!view.abort.signal.aborted) {
       try {
-        const res = await fetch(`${url.replace(/\/+$/, "")}/v1/remote/watch/${encodeURIComponent(id)}`, { headers: token ? { authorization: `Bearer ${token}` } : {}, signal: view.abort.signal });
+        const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
+        if (lastId) headers["last-event-id"] = lastId;
+        const res = await fetch(`${url.replace(/\/+$/, "")}/v1/remote/watch/${encodeURIComponent(id)}`, { headers, signal: view.abort.signal });
         if (res.status === 404 || res.status === 401) return; // No relay on this server, or one from before this route.
         const decoder = new TextDecoder();
         let buffer = "";
@@ -134,6 +140,8 @@ function watchLive(url: string, id: string): LiveView {
           const lines = (buffer + decoder.decode(chunk, { stream: true })).split("\n");
           buffer = lines.pop() ?? "";
           for (const line of lines) {
+            if (line.startsWith("id:")) lastId = line.slice(3).trim();
+            else if (line === "event: resync") Object.assign(view, { text: "", fresh: false, tool: undefined });
             if (!line.startsWith("data:")) continue;
             try {
               apply(JSON.parse(line.slice(5)).event);
@@ -2084,13 +2092,21 @@ export default function syncExtension(pi: ExtensionAPI) {
     });
   };
 
+  /** The assistant message being written and not saved yet: a transcript holds its text so far, which its events carried. */
+  const unsavedMessage = (host: RemoteHost, ctx: ExtensionContext) => {
+    const message = host.streamingMessage();
+    // Pi saves a message after message_end's handlers ran; until then the leaf is still the entry it follows.
+    if (!message || (message.ended && ctx.sessionManager.getLeafId?.() !== message.parentId)) return null;
+    return { seq: message.seq, parentId: message.parentId, text: message.text, thinking: message.thinking };
+  };
+
   const startRemoteHost = async (ctx: ExtensionContext) => {
     await stopRemoteHost(ctx);
     const url = configuredUrl();
     if (!url || !ctx.hasUI) return;
     const sessionId = ctx.sessionManager.getSessionId();
     remoteCtx = ctx;
-    const host = new RemoteHost({
+    const host: RemoteHost = new RemoteHost({
       baseUrl: url,
       token: process.env.PI_SYNC_TOKEN?.trim() || undefined,
       meta: {
@@ -2119,6 +2135,7 @@ export default function syncExtension(pi: ExtensionAPI) {
             pendingQuestion: pendingQuestion ?? null,
             waitingDialog: waitingDialog ?? null,
             entries: ctx.sessionManager.getBranch(),
+            streamingMessage: unsavedMessage(host, ctx),
           },
         }),
         onMessage: async (payload: RemoteMessagePayload) => {
@@ -2563,7 +2580,8 @@ export default function syncExtension(pi: ExtensionAPI) {
     const host = remoteHost ?? liveHost;
     if (!host) return;
     const e = (event as { assistantMessageEvent?: { type?: string; delta?: string } }).assistantMessageEvent;
-    const parent = liveHost && !remoteHost && liveParentId ? { parentId: liveParentId } : {};
+    // parentId on every delta: a watcher joining mid-message still knows which message the text belongs to.
+    const parent = liveParentId ? { parentId: liveParentId } : {};
     if (e?.type === "text_delta" && e.delta) host.pushEvent({ type: "text_delta", delta: e.delta, ...parent });
     else if (e?.type === "thinking_delta" && e.delta) host.pushEvent({ type: "thinking_delta", delta: e.delta, ...parent });
   });

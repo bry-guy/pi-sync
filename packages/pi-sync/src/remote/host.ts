@@ -51,6 +51,18 @@ export interface RemoteHostHandlers {
   onClose?: () => Promise<RemoteReply> | RemoteReply;
 }
 
+/** The assistant message being written, as far as the events numbered so far carry it. */
+export interface RemoteStreamingMessage {
+  /** Number of its message_start event. */
+  seq: number;
+  /** The entry it follows (message_start's parentId), or null when the event named none. */
+  parentId: string | null;
+  text: string;
+  thinking: string;
+  /** message_end was sent; the session may not have saved it yet. */
+  ended: boolean;
+}
+
 export type RemoteHostStatus = "connecting" | "online" | "offline" | "disabled";
 
 export interface RemoteHostOptions {
@@ -89,6 +101,8 @@ const IMMEDIATE_EVENTS = new Set([
  */
 export class RemoteHost {
   readonly hostId: string;
+  /** Names this host's numbering: every pushed event carries the next `seq`, and a transcript the last one it holds. */
+  readonly epoch = randomUUID();
   readonly sessionId: string;
   private readonly baseUrl: string;
   private readonly token?: string;
@@ -104,6 +118,8 @@ export class RemoteHost {
   private status: RemoteHostStatus = "connecting";
   private pollAbort?: AbortController;
   private eventQueue: unknown[] = [];
+  private seq = 0;
+  private streaming?: RemoteStreamingMessage;
   private flushTimer?: ReturnType<typeof setTimeout>;
   private seenMessageIds: string[] = [];
   private seenMessageSet = new Set<string>();
@@ -142,9 +158,13 @@ export class RemoteHost {
   }
 
   pushEvent(event: Record<string, unknown>): void {
-    if (this.stopped || !this.registered) return;
-    this.eventQueue.push(event);
+    if (this.stopped) return;
+    // Numbered even when it cannot be sent, so a reader sees the gap and reloads.
+    const seq = ++this.seq;
     const type = typeof event.type === "string" ? event.type : "";
+    this.track(type, event, seq);
+    if (!this.registered) return;
+    this.eventQueue.push({ ...event, seq });
     if (IMMEDIATE_EVENTS.has(type) || this.eventQueue.length >= 24) {
       void this.flushEvents();
       return;
@@ -156,6 +176,21 @@ export class RemoteHost {
       }, this.flushMs);
       this.flushTimer.unref?.();
     }
+  }
+
+  /** The assistant message being written, so a transcript can include the text its numbered events already carried. */
+  streamingMessage(): RemoteStreamingMessage | undefined {
+    return this.streaming ? { ...this.streaming } : undefined;
+  }
+
+  private track(type: string, event: Record<string, unknown>, seq: number): void {
+    const delta = typeof event.delta === "string" ? event.delta : "";
+    if (type === "message_start" && event.role === "assistant") {
+      this.streaming = { seq, parentId: typeof event.parentId === "string" ? event.parentId : null, text: "", thinking: "", ended: false };
+    } else if (this.streaming && !this.streaming.ended && type === "text_delta") this.streaming.text += delta;
+    else if (this.streaming && !this.streaming.ended && type === "thinking_delta") this.streaming.thinking += delta;
+    else if (this.streaming && type === "message_end") this.streaming.ended = true;
+    else if (type === "turn_end" || type === "turn_start") this.streaming = undefined;
   }
 
   /** Resolves once the events pushed so far were sent (or dropped). */
@@ -279,7 +314,15 @@ export class RemoteHost {
       if (cmd.sessionId !== this.sessionId) {
         reply = { status: 404, body: { error: "session_mismatch", message: "session is no longer active on this host" } };
       } else if (cmd.type === "transcript") {
-        reply = await this.handlers.onTranscript();
+        // The handler builds its reply synchronously, so the count read right after it is the last event it reflects.
+        const pending = this.handlers.onTranscript();
+        const mark = { epoch: this.epoch, seq: this.seq };
+        reply = await pending;
+        if (reply.status === 200 && reply.body && typeof reply.body === "object" && !Array.isArray(reply.body)) {
+          reply = { ...reply, body: { ...reply.body, ...mark } };
+        }
+        // Events up to the mark reach the relay before the transcript does, so a reader waiting for them is never long.
+        await this.flushEvents();
       } else if (cmd.type === "message") {
         const payload = (cmd.payload ?? {}) as RemoteMessagePayload;
         if (payload.clientMessageId && this.seenMessageSet.has(payload.clientMessageId)) {
@@ -336,7 +379,7 @@ export class RemoteHost {
         const res = await this.fetchImpl(`${this.baseUrl}/v1/remote/host/events`, {
           method: "POST",
           headers: this.headers(true),
-          body: JSON.stringify({ hostId: this.hostId, sessionId: this.sessionId, events: batch }),
+          body: JSON.stringify({ hostId: this.hostId, sessionId: this.sessionId, epoch: this.epoch, events: batch }),
           signal: AbortSignal.timeout(10_000),
         });
         if (res.status === 404) this.registered = false;

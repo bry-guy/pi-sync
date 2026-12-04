@@ -39,6 +39,7 @@ last `pi-project` custom entry. The server stores it and reports it in
 | GET | `/v1/sessions/:id/entries?from=N` | entries from index `N` on, a page at a time, without a lease |
 | POST | `/v1/sessions/:id/entries` | append entries conditionally under the lease |
 | DELETE | `/v1/sessions/:id/lease` | release lease |
+| POST | `/v1/sessions/:id/lease/request` | ask the holder to hand the conversation over (`{holder}`; 202, or 404 when nobody holds it) |
 
 ## Appending
 
@@ -98,6 +99,19 @@ normalized remote of each conversation's last workspace pointer (`none`
 selects unscoped conversations). The default
 lease heartbeat is 20 seconds and expiry is 120 seconds. A restart clears all
 leases.
+
+A client running a turn acquires with `"turn": true`. When such a lease expires
+instead of being released, the device running the turn went to sleep, lost its
+connection or crashed, and the list reports the conversation with
+`"interrupted": {"device", "at", "startedAt"}` until any device acquires it again
+(or for 7 days). Another device can then continue the turn. Like leases,
+interruptions live in memory and a restart forgets them.
+
+`POST /v1/sessions/:id/lease/request` with `{"holder": "<device>"}` marks the
+current lease as requested. The holder sees `requestedBy` in its next renewal
+and is expected to stop at its next step and release; the list shows
+`leaseRequestedBy` meanwhile. The requester then acquires as usual (or takes
+over if the holder never answers).
 
 ## Errors
 

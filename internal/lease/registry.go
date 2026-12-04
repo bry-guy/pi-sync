@@ -34,13 +34,36 @@ type Lease struct {
 	Holder     string    `json:"holder"`
 	AcquiredAt time.Time `json:"acquiredAt"`
 	ExpiresAt  time.Time `json:"expiresAt"`
+	// Turn marks a lease held for a running turn, as opposed to a brief upload between turns.
+	Turn bool `json:"turn,omitempty"`
+	// RequestedBy names a device that asked the holder to stop at its next step and hand the conversation over.
+	RequestedBy string `json:"requestedBy,omitempty"`
+}
+
+// Interruption is a turn whose lease expired instead of being released: the device running it went to sleep, lost
+// its connection or crashed before the turn finished.
+type Interruption struct {
+	Device    string    `json:"device"`
+	At        time.Time `json:"at"`
+	StartedAt time.Time `json:"startedAt"`
+}
+
+// interruptionTTL bounds how long an interruption nobody picked up is remembered.
+const interruptionTTL = 7 * 24 * time.Hour
+
+type Options struct {
+	// TakeOver replaces an active lease instead of failing with ErrActive.
+	TakeOver bool
+	// Turn marks the lease as a running turn, so its expiry is recorded as an interruption.
+	Turn bool
 }
 
 type Registry struct {
-	mu       sync.Mutex
-	leases   map[string]Lease
-	clock    Clock
-	duration time.Duration
+	mu          sync.Mutex
+	leases      map[string]Lease
+	interrupted map[string]Interruption
+	clock       Clock
+	duration    time.Duration
 }
 
 func New(clock Clock, duration time.Duration) *Registry {
@@ -50,24 +73,25 @@ func New(clock Clock, duration time.Duration) *Registry {
 	if duration <= 0 {
 		duration = DefaultExpiry
 	}
-	return &Registry{leases: make(map[string]Lease), clock: clock, duration: duration}
+	return &Registry{leases: make(map[string]Lease), interrupted: make(map[string]Interruption), clock: clock, duration: duration}
 }
 
 func (r *Registry) Acquire(sessionID, holder string) (Lease, error) {
-	return r.acquire(sessionID, holder, false)
+	return r.AcquireWith(sessionID, holder, Options{})
 }
 
 // TakeOver replaces any active lease, invalidating the previous holder's token.
 func (r *Registry) TakeOver(sessionID, holder string) (Lease, error) {
-	return r.acquire(sessionID, holder, true)
+	return r.AcquireWith(sessionID, holder, Options{TakeOver: true})
 }
 
-func (r *Registry) acquire(sessionID, holder string, takeOver bool) (Lease, error) {
+// AcquireWith takes the lease. Any device taking it picks the conversation up, so an interruption is forgotten.
+func (r *Registry) AcquireWith(sessionID, holder string, options Options) (Lease, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.clock.Now()
 	r.removeExpiredLocked(now)
-	if current, ok := r.leases[sessionID]; ok && !takeOver {
+	if current, ok := r.leases[sessionID]; ok && !options.TakeOver {
 		return current, ErrActive
 	}
 	token, err := newToken()
@@ -80,9 +104,34 @@ func (r *Registry) acquire(sessionID, holder string, takeOver bool) (Lease, erro
 		Holder:     sanitizeHolder(holder),
 		AcquiredAt: now,
 		ExpiresAt:  now.Add(r.duration),
+		Turn:       options.Turn,
 	}
 	r.leases[sessionID] = lease
+	delete(r.interrupted, sessionID)
 	return lease, nil
+}
+
+// Request asks the current holder to hand the conversation over; the holder learns it from its next renewal.
+func (r *Registry) Request(sessionID, by string) (Lease, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.removeExpiredLocked(r.clock.Now())
+	current, ok := r.leases[sessionID]
+	if !ok {
+		return Lease{}, ErrNotFound
+	}
+	current.RequestedBy = sanitizeHolder(by)
+	r.leases[sessionID] = current
+	return current, nil
+}
+
+// Interrupted reports a turn on this conversation that stopped without finishing and that nobody picked up since.
+func (r *Registry) Interrupted(sessionID string) (Interruption, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.removeExpiredLocked(r.clock.Now())
+	value, ok := r.interrupted[sessionID]
+	return value, ok
 }
 
 func (r *Registry) Renew(sessionID, token string) (Lease, error) {
@@ -92,7 +141,7 @@ func (r *Registry) Renew(sessionID, token string) (Lease, error) {
 	current, ok := r.leases[sessionID]
 	if !ok || !sameToken(current.Token, token) || !now.Before(current.ExpiresAt) {
 		if ok && !now.Before(current.ExpiresAt) {
-			delete(r.leases, sessionID)
+			r.expireLocked(sessionID, current)
 		}
 		return Lease{}, ErrInvalidToken
 	}
@@ -110,7 +159,7 @@ func (r *Registry) Release(sessionID, token string) error {
 		return ErrNotFound
 	}
 	if !now.Before(current.ExpiresAt) {
-		delete(r.leases, sessionID)
+		r.expireLocked(sessionID, current)
 		return ErrInvalidToken
 	}
 	if !sameToken(current.Token, token) {
@@ -132,13 +181,27 @@ func (r *Registry) Reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.leases = make(map[string]Lease)
+	r.interrupted = make(map[string]Interruption)
 }
 
 func (r *Registry) removeExpiredLocked(now time.Time) {
 	for id, current := range r.leases {
 		if !now.Before(current.ExpiresAt) {
-			delete(r.leases, id)
+			r.expireLocked(id, current)
 		}
+	}
+	for id, value := range r.interrupted {
+		if now.Sub(value.At) > interruptionTTL {
+			delete(r.interrupted, id)
+		}
+	}
+}
+
+// expireLocked drops a lease that ran out. A turn's lease running out means the turn never finished.
+func (r *Registry) expireLocked(sessionID string, current Lease) {
+	delete(r.leases, sessionID)
+	if current.Turn {
+		r.interrupted[sessionID] = Interruption{Device: current.Holder, At: current.ExpiresAt, StartedAt: current.AcquiredAt}
 	}
 }
 

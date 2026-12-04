@@ -54,3 +54,84 @@ func TestInvalidTokenDoesNotRelease(t *testing.T) {
 		t.Fatal("Reset() retained lease")
 	}
 }
+
+func TestTurnExpiryIsAnInterruption(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(100, 0)}
+	registry := New(clock, 10*time.Second)
+	if _, err := registry.AcquireWith("idle", "laptop", Options{}); err != nil {
+		t.Fatal(err)
+	}
+	released, err := registry.AcquireWith("released", "laptop", Options{Turn: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Release("released", released.Token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.AcquireWith("turn", "laptop", Options{Turn: true}); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = clock.now.Add(11 * time.Second)
+	got, ok := registry.Interrupted("turn")
+	if !ok || got.Device != "laptop" || !got.At.Equal(time.Unix(110, 0)) || !got.StartedAt.Equal(time.Unix(100, 0)) {
+		t.Fatalf("Interrupted(turn) = %+v, %v", got, ok)
+	}
+	for _, id := range []string{"idle", "released"} {
+		if _, ok := registry.Interrupted(id); ok {
+			t.Fatalf("%s: only an expired turn lease is an interruption", id)
+		}
+	}
+	// Whoever takes the conversation next picks the turn up.
+	if _, err := registry.AcquireWith("turn", "web", Options{Turn: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := registry.Interrupted("turn"); ok {
+		t.Fatal("acquiring did not clear the interruption")
+	}
+}
+
+func TestExpiryNoticedByRenewIsAnInterruption(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(100, 0)}
+	registry := New(clock, 10*time.Second)
+	held, err := registry.AcquireWith("turn", "laptop", Options{Turn: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.now = clock.now.Add(30 * time.Second)
+	if _, err := registry.Renew("turn", held.Token); !IsInvalidToken(err) {
+		t.Fatalf("Renew() after expiry = %v", err)
+	}
+	if _, ok := registry.Interrupted("turn"); !ok {
+		t.Fatal("a renewal that finds the lease expired must still record the interruption")
+	}
+	clock.now = clock.now.Add(interruptionTTL + time.Second)
+	if _, ok := registry.Interrupted("turn"); ok {
+		t.Fatal("an interruption nobody picked up is forgotten after its TTL")
+	}
+}
+
+func TestRequestReachesTheHolder(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(100, 0)}
+	registry := New(clock, 10*time.Second)
+	if _, err := registry.Request("turn", "web"); !IsNotFound(err) {
+		t.Fatalf("Request() without a lease = %v", err)
+	}
+	held, err := registry.AcquireWith("turn", "laptop", Options{Turn: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Request("turn", "web"); err != nil {
+		t.Fatal(err)
+	}
+	renewed, err := registry.Renew("turn", held.Token)
+	if err != nil || renewed.RequestedBy != "web" {
+		t.Fatalf("Renew() = %+v, %v; want requestedBy web", renewed, err)
+	}
+	if err := registry.Release("turn", held.Token); err != nil {
+		t.Fatal(err)
+	}
+	next, err := registry.AcquireWith("turn", "web", Options{Turn: true})
+	if err != nil || next.RequestedBy != "" {
+		t.Fatalf("next lease = %+v, %v", next, err)
+	}
+}

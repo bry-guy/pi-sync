@@ -2,24 +2,19 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 
-export type CodeSharing = "ask" | "auto" | "off";
-export type AutoSyncMode = "off" | "projects" | "on";
-
 /**
  * Client settings: `~/.pi/agent/pi-sync.json` (dotfiles), then `<agent dir>/pi-sync.json` when Pi uses another
- * agent dir (a hosted worker), then PI_SYNC_* environment variables; later sources win per key.
+ * agent dir, then PI_SYNC_* environment variables; later sources win per key.
  */
 export interface SyncConfig {
   serverUrl?: string;
   deviceLabel?: string;
-  /** Uncommitted code: ask once per repository, share without asking, or never share. `off` wins over a repository's answer. */
-  code: CodeSharing;
-  /** Auto-enroll conversations after their first reply: off, only inside pi-projects ("projects"), or everywhere ("on"). */
-  allSessions: AutoSyncMode;
-  /** Expose unsynced interactive sessions on this machine for remote control via pi-syncd. */
+  /** Expose interactive sessions on this machine for remote control via pi-syncd (default true when serverUrl is set). */
   remoteControl: boolean;
-  /** Tests only (PI_SYNC_HEARTBEAT_MS): the heartbeat must stay well inside the server's 120 s lease expiry. */
-  heartbeatMs: number;
+  /** Allow pi-sync-host to spawn or resume pi sessions on this machine (default false). */
+  allowSpawn: boolean;
+  /** Extra directories allowed for pi-sync-host spawn/resume (colon-separated in PI_SYNC_ALLOWED_DIRS). */
+  allowedDirs: string[];
   /** Settings that were ignored, for one warning at startup. */
   problems: string[];
 }
@@ -58,40 +53,32 @@ export function loadConfig(paths: string | string[], env: NodeJS.ProcessEnv = pr
     problems.push(`${key} must be a string`);
     return undefined;
   };
-  const choice = <T extends string>(key: string, envName: string, allowed: readonly T[], fallback: T): T => {
+  const onOff = (key: string, envName: string, fallback: boolean): boolean => {
     const value = pick(key, envName);
     if (value === undefined) return fallback;
-    if (typeof value === "string" && (allowed as readonly string[]).includes(value)) return value as T;
-    problems.push(`${key} must be one of ${allowed.join(", ")}`);
-    return fallback;
-  };
-  const autoSyncMode = (key: string, envName: string): AutoSyncMode => {
-    const value = pick(key, envName);
-    if (value === undefined) return "off";
-    if (value === true || value === "on" || value === "true" || value === "1") return "on";
-    if (value === false || value === "off" || value === "false" || value === "0") return "off";
-    if (value === "projects") return "projects";
-    problems.push(`${key} must be on, off, or projects`);
-    return "off";
-  };
-  const onOff = (key: string, envName: string): boolean => {
-    const value = pick(key, envName);
-    if (value === undefined) return false;
     if (value === true || value === "on" || value === "true" || value === "1") return true;
     if (value === false || value === "off" || value === "false" || value === "0") return false;
     problems.push(`${key} must be on or off`);
-    return false;
+    return fallback;
   };
-  const heartbeat = Math.min(30_000, Math.max(250, Number(env.PI_SYNC_HEARTBEAT_MS) || 20_000));
+  const dirList = (): string[] => {
+    const fromEnv = env.PI_SYNC_ALLOWED_DIRS?.trim();
+    if (fromEnv) return fromEnv.split(":").map((s) => s.trim()).filter(Boolean);
+    if (Array.isArray(file.allowedDirs)) {
+      return file.allowedDirs.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((s) => s.trim());
+    }
+    return [];
+  };
+
   const serverUrl = env.PI_SYNC_SERVER_URL?.trim() || env.PI_SYNC_URL?.trim() || text("serverUrl", "PI_SYNC_SERVER_URL");
   if (serverUrl && !/^https?:\/\//i.test(serverUrl)) problems.push("serverUrl must start with http:// or https://");
+  const validUrl = serverUrl && /^https?:\/\//i.test(serverUrl) ? serverUrl : undefined;
   return {
-    serverUrl: serverUrl && /^https?:\/\//i.test(serverUrl) ? serverUrl : undefined,
+    serverUrl: validUrl,
     deviceLabel: text("deviceLabel", "PI_SYNC_DEVICE_LABEL")?.slice(0, 64),
-    code: choice("code", "PI_SYNC_CODE", ["ask", "auto", "off"] as const, "ask"),
-    allSessions: autoSyncMode("allSessions", "PI_SYNC_ALL_SESSIONS"),
-    remoteControl: onOff("remoteControl", "PI_SYNC_REMOTE_CONTROL"),
-    heartbeatMs: heartbeat,
+    remoteControl: onOff("remoteControl", "PI_SYNC_REMOTE_CONTROL", Boolean(validUrl)),
+    allowSpawn: onOff("allowSpawn", "PI_SYNC_ALLOW_SPAWN", false),
+    allowedDirs: dirList(),
     problems,
   };
 }
@@ -113,6 +100,6 @@ export function defaultDeviceLabel(agentDir: string, host = hostname()): string 
   try {
     writeFileSync(`${path}.${process.pid}`, JSON.stringify({ ...file, name }) + "\n");
     renameSync(`${path}.${process.pid}`, path);
-  } catch {} // an agent dir that can't be written: the name is just not remembered
+  } catch {}
   return name;
 }

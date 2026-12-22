@@ -5,6 +5,7 @@ export interface RemoteSessionMeta {
   hostId: string;
   device: string;
   cwd: string;
+  project?: string;
   title?: string;
   model?: string;
   thinkingLevel?: string;
@@ -13,8 +14,6 @@ export interface RemoteSessionMeta {
   streaming: boolean;
   waitingDialog?: string;
   pendingQuestion?: unknown;
-  /** A synchronized conversation's turn, published for reading only: the relay refuses every command for it. */
-  watchOnly?: boolean;
 }
 
 export interface RemoteCommand {

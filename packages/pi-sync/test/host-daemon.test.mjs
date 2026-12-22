@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { encodeSessionDir, MachineHostDaemon } from "../dist/src/index.js";
+
+function setupEnv() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-sync-host-")));
+  const homeDir = join(root, "home");
+  const agentDir = join(homeDir, ".pi", "agent");
+  const projectsDir = join(agentDir, "pi-projects");
+  const projectA = join(projectsDir, "alpha");
+  const outsideDir = join(root, "outside");
+  mkdirSync(join(agentDir, "sessions"), { recursive: true });
+  mkdirSync(projectA, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(join(projectA, "project.json"), JSON.stringify({ id: "proj-alpha", name: "alpha" }));
+  return { root, homeDir, agentDir, projectsDir, projectA, outsideDir };
+}
+
+function writeSampleSession(agentDir, cwd, sessionId, title, userText) {
+  const dir = join(agentDir, "sessions", encodeSessionDir(cwd));
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `1700000000000_${sessionId}.jsonl`);
+  const lines = [
+    { type: "session", version: 3, id: sessionId, timestamp: "2026-12-20T00:00:00.000Z", cwd },
+    { type: "session_info", id: "e0", parentId: null, timestamp: "2026-12-20T00:00:01.000Z", name: title },
+    { type: "message", id: "e1", parentId: "e0", timestamp: "2026-12-20T00:00:02.000Z", message: { role: "user", content: userText } },
+    { type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-20T00:00:03.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-opus", content: [{ type: "text", text: "Done!" }] } },
+  ];
+  writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  return file;
+}
+
+test("MachineHostDaemon indexes history, filters by project/query, and serves read-only transcripts", async () => {
+  const env = setupEnv();
+  writeSampleSession(env.agentDir, env.projectA, "sess-alpha-1", "Alpha work", "Fix the widget");
+  writeSampleSession(env.agentDir, env.homeDir, "sess-home-1", "Home chat", "Hello home");
+  // Subagent tasks directory must be ignored.
+  const tasksDir = join(env.agentDir, "sessions", encodeSessionDir(env.projectA), "tasks");
+  mkdirSync(tasksDir, { recursive: true });
+  writeFileSync(
+    join(tasksDir, "sub.jsonl"),
+    [
+      { type: "session", version: 3, id: "sub-1", timestamp: "2026-12-20T00:00:00.000Z", cwd: env.projectA },
+      { type: "message", id: "s1", parentId: null, timestamp: "2026-12-20T00:00:01.000Z", message: { role: "user", content: "subagent" } },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join("\n") + "\n",
+  );
+
+  const daemon = new MachineHostDaemon({
+    baseUrl: "http://127.0.0.1:9999",
+    device: "tau",
+    agentDir: env.agentDir,
+    projectsDir: env.projectsDir,
+    homeDir: env.homeDir,
+    allowSpawn: false,
+  });
+
+  const all = await daemon.handleCommand({ reqId: "1", type: "machine_history", payload: {} });
+  assert.equal(all.status, 200);
+  assert.equal(all.body.sessions.length, 2);
+
+  const byProject = await daemon.handleCommand({ reqId: "2", type: "machine_history", payload: { project: "alpha" } });
+  assert.equal(byProject.status, 200);
+  assert.equal(byProject.body.sessions.length, 1);
+  assert.equal(byProject.body.sessions[0].sessionId, "sess-alpha-1");
+  assert.equal(byProject.body.sessions[0].project, "alpha");
+  assert.equal(byProject.body.sessions[0].title, "Alpha work");
+
+  const tr = await daemon.handleCommand({ reqId: "3", type: "machine_transcript", payload: { sessionId: "sess-alpha-1" } });
+  assert.equal(tr.status, 200);
+  assert.equal(tr.body.archived, true);
+  assert.equal(tr.body.streaming, false);
+  assert.equal(tr.body.project, "alpha");
+  assert.equal(tr.body.entries.length, 3);
+
+  const missing = await daemon.handleCommand({ reqId: "4", type: "machine_transcript", payload: { sessionId: "nope" } });
+  assert.equal(missing.status, 404);
+});
+
+test("MachineHostDaemon enforces allowSpawn and directory allowlist, supports Chat graduation and Resume", async () => {
+  const env = setupEnv();
+  const sampleFile = writeSampleSession(env.agentDir, env.projectA, "sess-old", "Old Alpha", "Continue work");
+
+  // 1. Spawn disabled refuses both spawn and resume.
+  const readonlyDaemon = new MachineHostDaemon({
+    baseUrl: "http://127.0.0.1:9999",
+    device: "macbookpro",
+    agentDir: env.agentDir,
+    projectsDir: env.projectsDir,
+    homeDir: env.homeDir,
+    allowSpawn: false,
+  });
+  const deniedSpawn = await readonlyDaemon.handleCommand({ reqId: "1", type: "machine_spawn", payload: { project: "alpha" } });
+  assert.equal(deniedSpawn.status, 403);
+  assert.equal(deniedSpawn.body.error, "spawn_disabled");
+  const deniedResume = await readonlyDaemon.handleCommand({ reqId: "2", type: "machine_resume", payload: { sessionId: "sess-old" } });
+  assert.equal(deniedResume.status, 403);
+
+  // 2. Spawn enabled enforces allowlist and spawns fixed pi --session <file>.
+  const spawned = [];
+  const daemon = new MachineHostDaemon({
+    baseUrl: "http://127.0.0.1:9999",
+    device: "tau",
+    agentDir: env.agentDir,
+    projectsDir: env.projectsDir,
+    homeDir: env.homeDir,
+    allowSpawn: true,
+    allowHome: false,
+    spawner: async (target) => {
+      spawned.push(target);
+      return { workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1" };
+    },
+  });
+
+  // Disallowed directory is rejected.
+  const blocked = await daemon.handleCommand({ reqId: "3", type: "machine_spawn", payload: { cwd: env.outsideDir } });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.body.error, "cwd_not_allowed");
+  assert.equal(spawned.length, 0);
+
+  // Allowed project spawns with pre-created session file and pi-project custom entry.
+  const okSpawn = await daemon.handleCommand({ reqId: "4", type: "machine_spawn", payload: { project: "alpha" } });
+  assert.equal(okSpawn.status, 201);
+  assert.equal(okSpawn.body.project, "alpha");
+  assert.equal(okSpawn.body.cwd, env.projectA);
+  assert.equal(spawned.length, 1);
+  const createdLines = readFileSync(spawned[0].sessionFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(createdLines[0].type, "session");
+  assert.equal(createdLines[0].id, okSpawn.body.sessionId);
+  assert.equal(createdLines[0].cwd, env.projectA);
+  assert.equal(createdLines[1].customType, "pi-project");
+  assert.equal(createdLines[1].data.name, "alpha");
+
+  // Chat graduation rewrites header id & cwd and preserves original messages.
+  const chatJsonl = [
+    { type: "session", version: 3, id: "chat-orig-id", timestamp: "2026-12-21T00:00:00.000Z", cwd: "/data/chats" },
+    { type: "message", id: "m1", parentId: null, timestamp: "2026-12-21T00:00:01.000Z", message: { role: "user", content: "Brainstorm idea" } },
+    { type: "message", id: "m2", parentId: "m1", timestamp: "2026-12-21T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "Great idea" }] } },
+  ]
+    .map((l) => JSON.stringify(l))
+    .join("\n");
+  const grad = await daemon.handleCommand({ reqId: "5", type: "machine_spawn", payload: { project: "alpha", jsonl: chatJsonl } });
+  assert.equal(grad.status, 201);
+  assert.notEqual(grad.body.sessionId, "chat-orig-id");
+  const gradLines = readFileSync(spawned[1].sessionFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(gradLines[0].id, grad.body.sessionId);
+  assert.equal(gradLines[0].cwd, env.projectA);
+  assert.equal(gradLines[1].message.content, "Brainstorm idea");
+  assert.equal(gradLines[3].customType, "pi-project");
+  assert.equal(gradLines[3].data.name, "alpha");
+
+  // Resume spawns the exact archived session file.
+  const res = await daemon.handleCommand({ reqId: "6", type: "machine_resume", payload: { sessionId: "sess-old" } });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.sessionId, "sess-old");
+  assert.equal(spawned[2].sessionFile, sampleFile);
+});

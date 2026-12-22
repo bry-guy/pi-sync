@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ type SessionMeta struct {
 	HostID          string          `json:"hostId"`
 	Device          string          `json:"device"`
 	Cwd             string          `json:"cwd"`
+	Project         string          `json:"project,omitempty"`
 	Title           string          `json:"title,omitempty"`
 	Model           string          `json:"model,omitempty"`
 	ThinkingLevel   string          `json:"thinkingLevel,omitempty"`
@@ -45,19 +47,39 @@ type SessionMeta struct {
 	Streaming       bool            `json:"streaming"`
 	WaitingDialog   string          `json:"waitingDialog,omitempty"`
 	PendingQuestion json.RawMessage `json:"pendingQuestion,omitempty"`
-	// WatchOnly marks a synchronized conversation's turn published for reading: it accepts no command.
-	WatchOnly bool `json:"watchOnly,omitempty"`
 	// Epoch and Seq name the last numbered event relayed for this session (the host numbers them).
 	Epoch     string    `json:"epoch,omitempty"`
 	Seq       uint64    `json:"seq,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// MachineCapabilities advertises what a connected pi-sync-host daemon supports.
+type MachineCapabilities struct {
+	History bool `json:"history"`
+	Spawn   bool `json:"spawn"`
+	Resume  bool `json:"resume"`
+}
+
+// MachineProject describes a registered pi project available on a machine.
+type MachineProject struct {
+	Name string `json:"name"`
+	Path string `json:"path,omitempty"`
+}
+
+// MachineMeta describes a connected pi-sync-host daemon on a machine (e.g. tau, macbookpro).
+type MachineMeta struct {
+	HostID       string              `json:"hostId"`
+	Device       string              `json:"device"`
+	Capabilities MachineCapabilities `json:"capabilities"`
+	Projects     []MachineProject    `json:"projects,omitempty"`
+	UpdatedAt    time.Time           `json:"updatedAt"`
+}
+
 // Command is an RPC request dispatched from a controller to the owning host.
 type Command struct {
 	ReqID     string          `json:"reqId"`
-	SessionID string          `json:"sessionId"`
-	Type      string          `json:"type"` // "transcript" | "message" | "stop" | "answer_question" | "set_thinking" | "set_model" | "close"
+	SessionID string          `json:"sessionId,omitempty"`
+	Type      string          `json:"type"` // session: "transcript"|"message"|"stop"|"answer_question"|"set_thinking"|"set_model"|"close"; machine: "machine_history"|"machine_transcript"|"machine_spawn"|"machine_resume"
 	Payload   json.RawMessage `json:"payload,omitempty"`
 }
 
@@ -73,8 +95,6 @@ type sseMessage struct {
 	data  []byte
 	// id is the stream position of a session event ("<relay epoch>-<n>"); empty for everything else.
 	id string
-	// watch is the session of a watch-only event; empty for everything else.
-	watch string
 }
 
 type replayEntry struct {
@@ -84,8 +104,6 @@ type replayEntry struct {
 
 type subscriber struct {
 	ch chan sseMessage
-	// watch limits a subscriber to one watch-only session's events.
-	watch string
 }
 
 type hostState struct {
@@ -93,6 +111,7 @@ type hostState struct {
 	lastSeen time.Time
 	polling  int
 	sessions map[string]SessionMeta
+	machine  *MachineMeta
 	commands []Command
 	notify   chan struct{}
 }
@@ -100,10 +119,11 @@ type hostState struct {
 type pendingRPC struct {
 	hostID    string
 	sessionID string
+	machine   bool
 	reply     chan hostReply
 }
 
-// Relay is a stateless in-memory broker between laptop hosts and pi-web controllers.
+// Relay is a stateless in-memory broker between machine/session hosts and pi-web controllers.
 // Nothing is persisted to disk; presence is derived strictly from active host polling.
 type Relay struct {
 	HostTTL    time.Duration
@@ -113,6 +133,7 @@ type Relay struct {
 	mu          sync.Mutex
 	hosts       map[string]*hostState
 	bySession   map[string]string // sessionId -> hostId
+	byMachine   map[string]string // device -> hostId
 	pending     map[string]*pendingRPC
 	subscribers map[*subscriber]struct{}
 	// Session events are numbered per relay process; replay holds the latest ones for reconnecting readers.
@@ -132,6 +153,7 @@ func New() *Relay {
 		PingEvery:   SSEPingInterval,
 		hosts:       make(map[string]*hostState),
 		bySession:   make(map[string]string),
+		byMachine:   make(map[string]string),
 		pending:     make(map[string]*pendingRPC),
 		subscribers: make(map[*subscriber]struct{}),
 		epoch:       newReqID()[:8],
@@ -167,32 +189,47 @@ func (r *Relay) Sweep() {
 	if ttl <= 0 {
 		ttl = DefaultHostTTL
 	}
-	changed := false
+	sessionsChanged := false
+	machinesChanged := false
 	for hostID, h := range r.hosts {
 		if h.polling > 0 || now.Sub(h.lastSeen) <= ttl {
 			continue
 		}
-		changed = r.removeHostLocked(hostID) || changed
+		sc, mc := r.removeHostLocked(hostID)
+		sessionsChanged = sessionsChanged || sc
+		machinesChanged = machinesChanged || mc
 	}
-	var snapshot []byte
-	if changed {
-		snapshot = r.sessionsEventLocked()
+	var sessionsSnap, machinesSnap []byte
+	if sessionsChanged {
+		sessionsSnap = r.sessionsEventLocked()
+	}
+	if machinesChanged {
+		machinesSnap = r.machinesEventLocked()
 	}
 	r.mu.Unlock()
-	if snapshot != nil {
-		r.broadcast(sseMessage{event: "sessions", data: snapshot})
+	if sessionsSnap != nil {
+		r.broadcast(sseMessage{event: "sessions", data: sessionsSnap})
+	}
+	if machinesSnap != nil {
+		r.broadcast(sseMessage{event: "machines", data: machinesSnap})
 	}
 }
 
-func (r *Relay) removeHostLocked(hostID string) bool {
+func (r *Relay) removeHostLocked(hostID string) (sessionsChanged bool, machinesChanged bool) {
 	h, ok := r.hosts[hostID]
 	if !ok {
-		return false
+		return false, false
 	}
-	hadSessions := len(h.sessions) > 0
+	sessionsChanged = len(h.sessions) > 0
 	for sid := range h.sessions {
 		if r.bySession[sid] == hostID {
 			delete(r.bySession, sid)
+		}
+	}
+	if h.machine != nil {
+		machinesChanged = true
+		if r.byMachine[h.machine.Device] == hostID {
+			delete(r.byMachine, h.machine.Device)
 		}
 	}
 	delete(r.hosts, hostID)
@@ -205,33 +242,25 @@ func (r *Relay) removeHostLocked(hostID string) bool {
 			}
 		}
 	}
-	return hadSessions
+	return sessionsChanged, machinesChanged
 }
 
 // ServeHTTP handles all /v1/remote/* routes with split credentials:
 //   - If remoteToken is empty, every /v1/remote/* route fails closed with 404.
-//   - /v1/remote/host/* and /v1/remote/watch/:id (one watch-only session's events) require syncToken (when non-empty).
-//   - Controller routes (/v1/remote/sessions, /v1/remote/events, /v1/remote/sessions/:id/*) require remoteToken.
+//   - /v1/remote/host/* requires syncToken (when non-empty).
+//   - Controller routes (/v1/remote/sessions, /v1/remote/machines, /v1/remote/events, ...) require remoteToken.
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request, syncToken, remoteToken string) {
 	if remoteToken == "" {
 		writeErr(w, http.StatusNotFound, "not_found", "remote control is not enabled")
 		return
 	}
 	path := req.URL.Path
-	watch, watching := strings.CutPrefix(path, "/v1/remote/watch/")
-	if watching || strings.HasPrefix(path, "/v1/remote/host/") {
+	if strings.HasPrefix(path, "/v1/remote/host/") {
 		if syncToken != "" && !bearerMatch(req.Header.Get("Authorization"), syncToken) {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "a valid sync token is required")
 			return
 		}
-		switch {
-		case !watching:
-			r.serveHost(w, req)
-		case watch == "" || strings.Contains(watch, "/") || req.Method != http.MethodGet:
-			writeErr(w, http.StatusNotFound, "not_found", "resource not found")
-		default:
-			r.serveEvents(w, req, watch)
-		}
+		r.serveHost(w, req)
 		return
 	}
 	if !bearerMatch(req.Header.Get("Authorization"), remoteToken) {
@@ -246,6 +275,10 @@ func (r *Relay) serveHost(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case path == "/v1/remote/host/register" && req.Method == http.MethodPost:
 		r.handleHostRegister(w, req)
+	case path == "/v1/remote/host/machine" && req.Method == http.MethodPost:
+		r.handleHostMachineRegister(w, req)
+	case path == "/v1/remote/host/machine" && req.Method == http.MethodDelete:
+		r.handleHostMachineUnregister(w, req)
 	case path == "/v1/remote/host/poll" && req.Method == http.MethodGet:
 		r.handleHostPoll(w, req)
 	case path == "/v1/remote/host/events" && req.Method == http.MethodPost:
@@ -264,10 +297,14 @@ func (r *Relay) serveController(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case path == "/v1/remote/sessions" && req.Method == http.MethodGet:
 		r.handleListSessions(w)
+	case path == "/v1/remote/machines" && req.Method == http.MethodGet:
+		r.handleListMachines(w)
 	case path == "/v1/remote/events" && req.Method == http.MethodGet:
-		r.serveEvents(w, req, "")
+		r.serveEvents(w, req)
 	case strings.HasPrefix(path, "/v1/remote/sessions/"):
 		r.handleControllerSession(w, req)
+	case strings.HasPrefix(path, "/v1/remote/machines/"):
+		r.handleControllerMachine(w, req)
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 	}
@@ -286,6 +323,7 @@ func (r *Relay) handleHostRegister(w http.ResponseWriter, req *http.Request) {
 	meta.SessionID = strings.TrimSpace(meta.SessionID)
 	meta.HostID = strings.TrimSpace(meta.HostID)
 	meta.Device = strings.TrimSpace(meta.Device)
+	meta.Project = strings.TrimSpace(meta.Project)
 	if meta.SessionID == "" || meta.HostID == "" || meta.Device == "" {
 		writeErr(w, http.StatusBadRequest, "invalid_registration", "sessionId, hostId, and device are required")
 		return
@@ -312,6 +350,93 @@ func (r *Relay) handleHostRegister(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": meta})
 }
 
+func (r *Relay) handleHostMachineRegister(w http.ResponseWriter, req *http.Request) {
+	body, ok := readBody(w, req, maxRegisterBytes)
+	if !ok {
+		return
+	}
+	var meta MachineMeta
+	if err := json.Unmarshal(body, &meta); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json", "invalid machine registration payload")
+		return
+	}
+	meta.HostID = strings.TrimSpace(meta.HostID)
+	meta.Device = strings.TrimSpace(meta.Device)
+	if meta.HostID == "" || meta.Device == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_registration", "hostId and device are required")
+		return
+	}
+	meta.UpdatedAt = r.now().UTC()
+
+	r.mu.Lock()
+	// Replacing a previous machine daemon for the same device lets a restarted pi-sync-host take over immediately.
+	if prevHostID, exists := r.byMachine[meta.Device]; exists && prevHostID != meta.HostID {
+		if prevHost, ok := r.hosts[prevHostID]; ok {
+			prevHost.machine = nil
+			if len(prevHost.sessions) == 0 && prevHost.polling == 0 {
+				delete(r.hosts, prevHostID)
+			}
+		}
+		for reqID, p := range r.pending {
+			if p.hostID == prevHostID && p.machine {
+				delete(r.pending, reqID)
+				select {
+				case p.reply <- hostReply{Status: http.StatusServiceUnavailable, Body: errJSON("host_offline", "machine host reconnected")}:
+				default:
+				}
+			}
+		}
+	}
+	h := r.ensureHostLocked(meta.HostID)
+	h.lastSeen = r.now()
+	if h.machine != nil && h.machine.Device != meta.Device && r.byMachine[h.machine.Device] == meta.HostID {
+		delete(r.byMachine, h.machine.Device)
+	}
+	copied := meta
+	h.machine = &copied
+	r.byMachine[meta.Device] = meta.HostID
+	snapshot := r.machinesEventLocked()
+	r.mu.Unlock()
+
+	r.broadcast(sseMessage{event: "machines", data: snapshot})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "machine": meta})
+}
+
+func (r *Relay) handleHostMachineUnregister(w http.ResponseWriter, req *http.Request) {
+	hostID := strings.TrimSpace(req.URL.Query().Get("hostId"))
+	if hostID == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "hostId is required")
+		return
+	}
+	r.mu.Lock()
+	var snapshot []byte
+	if h, ok := r.hosts[hostID]; ok && h.machine != nil {
+		device := h.machine.Device
+		h.machine = nil
+		if r.byMachine[device] == hostID {
+			delete(r.byMachine, device)
+		}
+		if len(h.sessions) == 0 && h.polling == 0 {
+			delete(r.hosts, hostID)
+		}
+		for reqID, p := range r.pending {
+			if p.hostID == hostID && p.machine {
+				delete(r.pending, reqID)
+				select {
+				case p.reply <- hostReply{Status: http.StatusServiceUnavailable, Body: errJSON("host_offline", "machine host disconnected")}:
+				default:
+				}
+			}
+		}
+		snapshot = r.machinesEventLocked()
+	}
+	r.mu.Unlock()
+	if snapshot != nil {
+		r.broadcast(sseMessage{event: "machines", data: snapshot})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (r *Relay) handleHostUnregister(w http.ResponseWriter, req *http.Request) {
 	sessionID := strings.TrimPrefix(req.URL.Path, "/v1/remote/host/sessions/")
 	hostID := strings.TrimSpace(req.URL.Query().Get("hostId"))
@@ -325,7 +450,7 @@ func (r *Relay) handleHostUnregister(w http.ResponseWriter, req *http.Request) {
 		delete(r.bySession, sessionID)
 		if h, exists := r.hosts[hostID]; exists {
 			delete(h.sessions, sessionID)
-			if len(h.sessions) == 0 && h.polling == 0 {
+			if len(h.sessions) == 0 && h.machine == nil && h.polling == 0 {
 				delete(r.hosts, hostID)
 			}
 		}
@@ -437,10 +562,6 @@ func (r *Relay) handleHostEvents(w http.ResponseWriter, req *http.Request) {
 	meta := h.sessions[payload.SessionID]
 
 	msg := sseMessage{event: "session_event"}
-	device := ""
-	if meta.WatchOnly {
-		msg.watch, device = payload.SessionID, meta.Device
-	}
 	for _, evt := range payload.Events {
 		// The host numbers its events; the number goes out beside the event so a reader can line it up with a transcript.
 		var numbered struct {
@@ -457,9 +578,7 @@ func (r *Relay) handleHostEvents(w http.ResponseWriter, req *http.Request) {
 			Event     json.RawMessage `json:"event"`
 			Epoch     string          `json:"epoch,omitempty"`
 			Seq       uint64          `json:"seq,omitempty"`
-			WatchOnly bool            `json:"watchOnly,omitempty"`
-			Device    string          `json:"device,omitempty"`
-		}{SessionID: payload.SessionID, Event: evt, Epoch: epoch, Seq: numbered.Seq, WatchOnly: meta.WatchOnly, Device: device})
+		}{SessionID: payload.SessionID, Event: evt, Epoch: epoch, Seq: numbered.Seq})
 		if err != nil {
 			continue
 		}
@@ -510,8 +629,15 @@ func (r *Relay) handleListSessions(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
-// serveEvents streams every session's events to a controller, or (watch set) one watch-only session's events.
-func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch string) {
+func (r *Relay) handleListMachines(w http.ResponseWriter) {
+	r.mu.Lock()
+	machines := r.listMachinesLocked()
+	r.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"machines": machines})
+}
+
+// serveEvents streams sessions, machines, and live session events to a controller.
+func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming_unsupported", "streaming is not supported")
@@ -530,12 +656,13 @@ func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch stri
 	if q := req.URL.Query().Get("after"); q != "" {
 		after = q
 	}
-	sub := &subscriber{ch: make(chan sseMessage, subscriberBufSize), watch: watch}
+	sub := &subscriber{ch: make(chan sseMessage, subscriberBufSize)}
 	r.mu.Lock()
 	// Taken under the lock that numbers events, so the replay and the live stream neither overlap nor leave a gap.
-	missed, resumed := r.missedLocked(after, watch)
+	missed, resumed := r.missedLocked(after)
 	r.subscribers[sub] = struct{}{}
-	initial := r.sessionsEventLocked()
+	initialSessions := r.sessionsEventLocked()
+	initialMachines := r.machinesEventLocked()
 	r.mu.Unlock()
 
 	defer func() {
@@ -551,11 +678,8 @@ func (r *Relay) serveEvents(w http.ResponseWriter, req *http.Request, watch stri
 		_ = writeSSEMessage(w, msg)
 	}
 	// After the replay, so the snapshot's per-session numbers never run ahead of the events before it.
-	if watch == "" {
-		_ = writeSSE(w, "sessions", initial)
-	} else {
-		_, _ = io.WriteString(w, ": watching\n\n")
-	}
+	_ = writeSSE(w, "machines", initialMachines)
+	_ = writeSSE(w, "sessions", initialSessions)
 	flusher.Flush()
 
 	pingEvery := r.PingEvery
@@ -594,17 +718,10 @@ func (r *Relay) handleControllerSession(w http.ResponseWriter, req *http.Request
 	}
 	sessionID := parts[0]
 	action := parts[1]
-	r.mu.Lock()
-	watchOnly := r.hosts[r.bySession[sessionID]] != nil && r.hosts[r.bySession[sessionID]].sessions[sessionID].WatchOnly
-	r.mu.Unlock()
-	if watchOnly {
-		writeErr(w, http.StatusForbidden, "watch_only", "this conversation can be watched here, not controlled")
-		return
-	}
 
 	switch {
 	case action == "transcript" && len(parts) == 2 && req.Method == http.MethodGet:
-		r.dispatchRPC(w, req.Context(), sessionID, "transcript", nil)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "transcript", nil)
 	case action == "message" && len(parts) == 2 && req.Method == http.MethodPost:
 		body, ok := readBody(w, req, maxCommandBytes)
 		if !ok {
@@ -614,11 +731,11 @@ func (r *Relay) handleControllerSession(w http.ResponseWriter, req *http.Request
 			writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
 			return
 		}
-		r.dispatchRPC(w, req.Context(), sessionID, "message", body)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "message", body)
 	case action == "stop" && len(parts) == 2 && req.Method == http.MethodPost:
-		r.dispatchRPC(w, req.Context(), sessionID, "stop", nil)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "stop", nil)
 	case action == "close" && len(parts) == 2 && req.Method == http.MethodPost:
-		r.dispatchRPC(w, req.Context(), sessionID, "close", nil)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "close", nil)
 	case action == "thinking" && len(parts) == 2 && req.Method == http.MethodPost:
 		body, ok := readBody(w, req, maxRegisterBytes)
 		if !ok {
@@ -628,7 +745,7 @@ func (r *Relay) handleControllerSession(w http.ResponseWriter, req *http.Request
 			writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
 			return
 		}
-		r.dispatchRPC(w, req.Context(), sessionID, "set_thinking", body)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "set_thinking", body)
 	case action == "model" && len(parts) == 2 && req.Method == http.MethodPost:
 		body, ok := readBody(w, req, maxRegisterBytes)
 		if !ok {
@@ -638,7 +755,7 @@ func (r *Relay) handleControllerSession(w http.ResponseWriter, req *http.Request
 			writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
 			return
 		}
-		r.dispatchRPC(w, req.Context(), sessionID, "set_model", body)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "set_model", body)
 	case action == "extension-ui" && len(parts) == 3 && parts[2] != "" && req.Method == http.MethodPost:
 		body, ok := readBody(w, req, maxRegisterBytes)
 		if !ok {
@@ -655,13 +772,84 @@ func (r *Relay) handleControllerSession(w http.ResponseWriter, req *http.Request
 			RequestID string          `json:"requestId"`
 			Body      json.RawMessage `json:"body"`
 		}{RequestID: parts[2], Body: body})
-		r.dispatchRPC(w, req.Context(), sessionID, "answer_question", wrapped)
+		r.dispatchSessionRPC(w, req.Context(), sessionID, "answer_question", wrapped)
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 	}
 }
 
-func (r *Relay) dispatchRPC(w http.ResponseWriter, ctx context.Context, sessionID, cmdType string, payload json.RawMessage) {
+func (r *Relay) handleControllerMachine(w http.ResponseWriter, req *http.Request) {
+	rest := strings.TrimPrefix(req.URL.Path, "/v1/remote/machines/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 2 || parts[0] == "" {
+		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
+		return
+	}
+	device, err := url.PathUnescape(parts[0])
+	if err != nil || strings.TrimSpace(device) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid machine device name")
+		return
+	}
+	action := parts[1]
+
+	switch {
+	case action == "history" && len(parts) == 2 && req.Method == http.MethodGet:
+		q := req.URL.Query()
+		payload := map[string]any{}
+		if p := strings.TrimSpace(q.Get("project")); p != "" {
+			payload["project"] = p
+		}
+		if s := strings.TrimSpace(q.Get("q")); s != "" {
+			payload["q"] = s
+		}
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				payload["limit"] = n
+			}
+		}
+		raw, _ := json.Marshal(payload)
+		r.dispatchMachineRPC(w, req.Context(), device, "machine_history", raw)
+
+	case action == "history" && len(parts) == 4 && parts[2] != "" && parts[3] == "transcript" && req.Method == http.MethodGet:
+		sessionID, err := url.PathUnescape(parts[2])
+		if err != nil || strings.TrimSpace(sessionID) == "" {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "invalid session id")
+			return
+		}
+		raw, _ := json.Marshal(map[string]string{"sessionId": sessionID})
+		r.dispatchMachineRPC(w, req.Context(), device, "machine_transcript", raw)
+
+	case action == "spawn" && len(parts) == 2 && req.Method == http.MethodPost:
+		body, ok := readBody(w, req, maxCommandBytes)
+		if !ok {
+			return
+		}
+		if len(body) == 0 {
+			body = []byte("{}")
+		}
+		if !json.Valid(body) {
+			writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+			return
+		}
+		r.dispatchMachineRPC(w, req.Context(), device, "machine_spawn", body)
+
+	case action == "resume" && len(parts) == 2 && req.Method == http.MethodPost:
+		body, ok := readBody(w, req, maxRegisterBytes)
+		if !ok {
+			return
+		}
+		if !json.Valid(body) {
+			writeErr(w, http.StatusBadRequest, "invalid_json", "request body must be valid JSON")
+			return
+		}
+		r.dispatchMachineRPC(w, req.Context(), device, "machine_resume", body)
+
+	default:
+		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
+	}
+}
+
+func (r *Relay) dispatchSessionRPC(w http.ResponseWriter, ctx context.Context, sessionID, cmdType string, payload json.RawMessage) {
 	reqID := newReqID()
 	r.mu.Lock()
 	hostID, ok := r.bySession[sessionID]
@@ -693,6 +881,44 @@ func (r *Relay) dispatchRPC(w http.ResponseWriter, ctx context.Context, sessionI
 	h.notify = make(chan struct{})
 	r.mu.Unlock()
 
+	r.awaitRPC(w, ctx, reqID, pending)
+}
+
+func (r *Relay) dispatchMachineRPC(w http.ResponseWriter, ctx context.Context, device, cmdType string, payload json.RawMessage) {
+	reqID := newReqID()
+	r.mu.Lock()
+	hostID, ok := r.byMachine[device]
+	if !ok {
+		r.mu.Unlock()
+		writeErr(w, http.StatusNotFound, "machine_offline", "machine host is not connected")
+		return
+	}
+	h, ok := r.hosts[hostID]
+	if !ok || h.machine == nil {
+		delete(r.byMachine, device)
+		r.mu.Unlock()
+		writeErr(w, http.StatusNotFound, "machine_offline", "machine host is not connected")
+		return
+	}
+	pending := &pendingRPC{
+		hostID:  hostID,
+		machine: true,
+		reply:   make(chan hostReply, 1),
+	}
+	r.pending[reqID] = pending
+	h.commands = append(h.commands, Command{
+		ReqID:   reqID,
+		Type:    cmdType,
+		Payload: payload,
+	})
+	close(h.notify)
+	h.notify = make(chan struct{})
+	r.mu.Unlock()
+
+	r.awaitRPC(w, ctx, reqID, pending)
+}
+
+func (r *Relay) awaitRPC(w http.ResponseWriter, ctx context.Context, reqID string, pending *pendingRPC) {
 	timeout := r.RPCTimeout
 	if timeout <= 0 {
 		timeout = DefaultRPCTimeout
@@ -753,8 +979,26 @@ func (r *Relay) listSessionsLocked() []SessionMeta {
 	return sessions
 }
 
+func (r *Relay) listMachinesLocked() []MachineMeta {
+	machines := make([]MachineMeta, 0, len(r.byMachine))
+	for _, hostID := range r.byMachine {
+		if h, ok := r.hosts[hostID]; ok && h.machine != nil {
+			machines = append(machines, *h.machine)
+		}
+	}
+	sort.Slice(machines, func(i, j int) bool {
+		return machines[i].Device < machines[j].Device
+	})
+	return machines
+}
+
 func (r *Relay) sessionsEventLocked() []byte {
 	data, _ := json.Marshal(map[string]any{"sessions": r.listSessionsLocked()})
+	return data
+}
+
+func (r *Relay) machinesEventLocked() []byte {
+	data, _ := json.Marshal(map[string]any{"machines": r.listMachinesLocked()})
 	return data
 }
 
@@ -782,10 +1026,10 @@ func (r *Relay) publishLocked(msg sseMessage) {
 	r.fanoutLocked(msg)
 }
 
-// missedLocked returns the session events after the stream position `after` ("<relay epoch>-<n>") for one subscriber.
+// missedLocked returns the session events after the stream position `after` ("<relay epoch>-<n>").
 // resumed is false when the reader asked to resume and the relay can no longer serve every event it missed (the
 // relay restarted or already dropped them): the reader must reload its transcripts.
-func (r *Relay) missedLocked(after, watch string) (missed []sseMessage, resumed bool) {
+func (r *Relay) missedLocked(after string) (missed []sseMessage, resumed bool) {
 	if after == "" {
 		return nil, true
 	}
@@ -801,7 +1045,7 @@ func (r *Relay) missedLocked(after, watch string) (missed []sseMessage, resumed 
 		return nil, false
 	}
 	for _, entry := range r.replay {
-		if entry.n > n && (watch == "" || entry.msg.watch == watch) {
+		if entry.n > n {
 			missed = append(missed, entry.msg)
 		}
 	}
@@ -810,9 +1054,6 @@ func (r *Relay) missedLocked(after, watch string) (missed []sseMessage, resumed 
 
 func (r *Relay) fanoutLocked(msg sseMessage) {
 	for sub := range r.subscribers {
-		if sub.watch != "" && sub.watch != msg.watch {
-			continue
-		}
 		select {
 		case sub.ch <- msg:
 		default:

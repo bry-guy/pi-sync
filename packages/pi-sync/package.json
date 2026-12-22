@@ -1,10 +1,13 @@
 {
   "name": "@bry-guy/pi-sync",
-  "version": "0.1.2",
-  "description": "Pi conversation synchronization client, extension, and workspace skill",
+  "version": "0.2.0",
+  "description": "Pi remote control extension and machine host daemon",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "bin": {
+    "pi-sync-host": "./dist/src/bin/pi-sync-host.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -13,19 +16,10 @@
     "./protocol": {
       "types": "./dist/src/protocol.d.ts",
       "import": "./dist/src/protocol.js"
-    },
-    "./client": {
-      "types": "./dist/src/client/client.d.ts",
-      "import": "./dist/src/client/client.js"
-    },
-    "./session": {
-      "types": "./dist/src/session/index.d.ts",
-      "import": "./dist/src/session/index.js"
     }
   },
   "files": [
     "dist",
-    "skills",
     "extensions",
     "README.md",
     "LICENSE"
@@ -33,8 +27,7 @@
   "keywords": [
     "pi-package",
     "pi",
-    "conversation",
-    "sync"
+    "remote-control"
   ],
   "license": "MIT",
   "repository": {
@@ -66,9 +59,6 @@
   "pi": {
     "extensions": [
       "dist/extensions/sync.js"
-    ],
-    "skills": [
-      "skills"
     ]
   }
 }

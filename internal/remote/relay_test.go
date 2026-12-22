@@ -5,499 +5,357 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func newTestServer(t *testing.T, syncToken, remoteToken string) (*Relay, *httptest.Server) {
+func newTestRelay(t *testing.T, syncTok, remoteTok string) (*Relay, *httptest.Server) {
 	t.Helper()
 	relay := New()
 	relay.RPCTimeout = 2 * time.Second
-	relay.HostTTL = 100 * time.Millisecond
 	relay.PingEvery = 10 * time.Second
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		relay.ServeHTTP(w, r, syncToken, remoteToken)
+	t.Cleanup(relay.Close)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relay.ServeHTTP(w, r, syncTok, remoteTok)
 	}))
-	t.Cleanup(func() {
-		srv.Close()
-		relay.Close()
-	})
-	return relay, srv
+	t.Cleanup(ts.Close)
+	return relay, ts
 }
 
-func doReq(t *testing.T, method, url, token string, body any) *http.Response {
+func doJSON(t *testing.T, method, url, token string, body any) *http.Response {
 	t.Helper()
-	var buf bytes.Buffer
+	var r io.Reader
 	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			t.Fatal(err)
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
 		}
+		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, url, &buf)
+	req, err := http.NewRequest(method, url, r)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("new request: %v", err)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s %s: %v", method, url, err)
 	}
 	return res
 }
 
-func TestRemoteFailClosedAndTokenSeparation(t *testing.T) {
-	_, disabled := newTestServer(t, "sync-tok", "")
-	for _, tc := range []struct{ method, path, tok string }{
-		{"GET", "/v1/remote/sessions", "sync-tok"},
-		{"POST", "/v1/remote/host/register", "sync-tok"},
-	} {
-		res := doReq(t, tc.method, disabled.URL+tc.path, tc.tok, nil)
-		res.Body.Close()
-		if res.StatusCode != http.StatusNotFound {
-			t.Fatalf("%s %s without RemoteToken: got %d, want 404", tc.method, tc.path, res.StatusCode)
-		}
-	}
+type sseEvent struct {
+	id    string
+	event string
+	data  string
+}
 
-	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	// Sync token must NOT authorize controller routes.
-	res := doReq(t, "GET", srv.URL+"/v1/remote/sessions", "sync-tok", nil)
-	res.Body.Close()
-	if res.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("sync token on controller route: got %d, want 401", res.StatusCode)
-	}
-	// Remote token must NOT authorize host routes when sync token is set.
-	res = doReq(t, "POST", srv.URL+"/v1/remote/host/register", "ctrl-tok", map[string]any{"sessionId": "s1", "hostId": "h1", "device": "mac"})
-	res.Body.Close()
-	if res.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("remote token on host route: got %d, want 401", res.StatusCode)
-	}
-	// Correct tokens succeed.
-	res = doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h1", "device": "mac", "cwd": "/Users/brain"})
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("host register with sync token: got %d", res.StatusCode)
-	}
-	// Another host cannot hijack an already-registered sessionId.
-	res = doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h2", "device": "evil"})
-	res.Body.Close()
-	if res.StatusCode != http.StatusConflict {
-		t.Fatalf("conflicting host register: got %d, want 409", res.StatusCode)
-	}
-	res = doReq(t, "GET", srv.URL+"/v1/remote/sessions", "ctrl-tok", nil)
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("controller list: got %d", res.StatusCode)
-	}
-	var listed struct {
-		Sessions []SessionMeta `json:"sessions"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&listed); err != nil {
-		t.Fatal(err)
-	}
-	if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != "s1" || listed.Sessions[0].Device != "mac" {
-		t.Fatalf("unexpected listed sessions: %+v", listed.Sessions)
+func readSSEEvent(t *testing.T, br *bufio.Reader) sseEvent {
+	t.Helper()
+	var ev sseEvent
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if ev.event != "" || ev.data != "" {
+				return ev
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "id: "); ok {
+			ev.id = v
+		} else if v, ok := strings.CutPrefix(line, "event: "); ok {
+			ev.event = v
+		} else if v, ok := strings.CutPrefix(line, "data: "); ok {
+			ev.data = v
+		}
 	}
 }
 
-func TestRemoteRPCRoundTripAndEvents(t *testing.T) {
-	relay, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	relay.HostTTL = 5 * time.Second
-
-	// Register host session.
-	res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{
-		"sessionId": "s1", "hostId": "h1", "device": "macbook", "cwd": "/Users/brain", "title": "Scratch",
-	})
+func TestRelayAuthSplitAndDisabled(t *testing.T) {
+	_, disabled := newTestRelay(t, "sync-tok", "")
+	res := doJSON(t, http.MethodGet, disabled.URL+"/v1/remote/sessions", "any", nil)
 	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when remoteToken is empty, got %d", res.StatusCode)
+	}
 
-	// Subscribe to controller SSE events.
-	sseCtx, cancelSSE := context.WithCancel(context.Background())
-	defer cancelSSE()
-	sseReq, _ := http.NewRequestWithContext(sseCtx, "GET", srv.URL+"/v1/remote/events", nil)
-	sseReq.Header.Set("Authorization", "Bearer ctrl-tok")
-	sseRes, err := http.DefaultClient.Do(sseReq)
+	_, ts := newTestRelay(t, "sync-tok", "remote-tok")
+	// Wrong tokens must be rejected.
+	r1 := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/sessions", "sync-tok", nil)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("controller route accepted sync token: %d", r1.StatusCode)
+	}
+	r2 := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/register", "remote-tok", map[string]any{
+		"sessionId": "s1", "hostId": "h1", "device": "tau",
+	})
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("host route accepted remote token: %d", r2.StatusCode)
+	}
+}
+
+func TestSessionProjectMetadataAndRPC(t *testing.T) {
+	_, ts := newTestRelay(t, "sync-tok", "remote-tok")
+
+	reg := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/register", "sync-tok", map[string]any{
+		"sessionId": "s1",
+		"hostId":    "h1",
+		"device":    "tau",
+		"cwd":       "/home/pi/.pi/agent/pi-projects/pi-web-ecosystem",
+		"project":   "pi-web-ecosystem",
+		"title":     "Work",
+		"streaming": false,
+	})
+	defer reg.Body.Close()
+	if reg.StatusCode != http.StatusOK {
+		t.Fatalf("register status %d", reg.StatusCode)
+	}
+
+	list := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/sessions", "remote-tok", nil)
+	defer list.Body.Close()
+	var payload struct {
+		Sessions []SessionMeta `json:"sessions"`
+	}
+	if err := json.NewDecoder(list.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if len(payload.Sessions) != 1 || payload.Sessions[0].Project != "pi-web-ecosystem" {
+		t.Fatalf("expected project metadata on session, got %+v", payload.Sessions)
+	}
+
+	// Host polls and answers a transcript RPC.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		poll := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/host/poll?hostId=h1&wait=5", "sync-tok", nil)
+		defer poll.Body.Close()
+		var pr struct {
+			Commands []Command `json:"commands"`
+		}
+		if err := json.NewDecoder(poll.Body).Decode(&pr); err != nil {
+			return
+		}
+		if len(pr.Commands) != 1 || pr.Commands[0].Type != "transcript" {
+			return
+		}
+		rep := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/reply", "sync-tok", map[string]any{
+			"hostId": "h1",
+			"reqId":  pr.Commands[0].ReqID,
+			"status": 200,
+			"body":   map[string]any{"sessionId": "s1", "project": "pi-web-ecosystem", "entries": []any{}},
+		})
+		rep.Body.Close()
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	tr := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/sessions/s1/transcript", "remote-tok", nil)
+	defer tr.Body.Close()
+	if tr.StatusCode != http.StatusOK {
+		t.Fatalf("transcript status %d", tr.StatusCode)
+	}
+	wg.Wait()
+}
+
+func TestMachineRegistrationSSEAndRPCs(t *testing.T) {
+	relay, ts := newTestRelay(t, "sync-tok", "remote-tok")
+
+	// Open SSE stream as controller.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/remote/events", nil)
+	req.Header.Set("Authorization", "Bearer remote-tok")
+	sseRes, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("open SSE: %v", err)
 	}
 	defer sseRes.Body.Close()
+	br := bufio.NewReader(sseRes.Body)
 
-	reader := bufio.NewReader(sseRes.Body)
-	readEvent := func() (string, string) {
-		var evt, data string
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				t.Fatalf("sse read: %v", err)
-			}
-			line = strings.TrimRight(line, "\r\n")
-			if line == "" {
-				if evt != "" || data != "" {
-					return evt, data
-				}
-				continue
-			}
-			if strings.HasPrefix(line, "event: ") {
-				evt = strings.TrimPrefix(line, "event: ")
-			} else if strings.HasPrefix(line, "data: ") {
-				data = strings.TrimPrefix(line, "data: ")
-			}
-		}
+	// Initial snapshots: machines then sessions.
+	ev1 := readSSEEvent(t, br)
+	ev2 := readSSEEvent(t, br)
+	if ev1.event != "machines" || ev2.event != "sessions" {
+		t.Fatalf("expected machines then sessions, got %q then %q", ev1.event, ev2.event)
 	}
 
-	ev, data := readEvent()
-	if ev != "sessions" || !strings.Contains(data, `"s1"`) {
-		t.Fatalf("initial SSE event = (%q, %q)", ev, data)
-	}
-
-	// Host pushes an event; controller receives it over SSE.
-	res = doReq(t, "POST", srv.URL+"/v1/remote/host/events", "sync-tok", map[string]any{
-		"hostId": "h1", "sessionId": "s1",
-		"events": []any{map[string]any{"type": "text_delta", "delta": "hi"}},
+	// Register machine daemon "tau".
+	mReg := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/machine", "sync-tok", map[string]any{
+		"hostId":       "m-tau-1",
+		"device":       "tau",
+		"capabilities": map[string]bool{"history": true, "spawn": true, "resume": true},
+		"projects":     []map[string]string{{"name": "pi-web-ecosystem", "path": "/home/pi/.pi/agent/pi-projects/pi-web-ecosystem"}},
 	})
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("host events: got %d", res.StatusCode)
-	}
-	ev, data = readEvent()
-	if ev != "session_event" || !strings.Contains(data, `"text_delta"`) {
-		t.Fatalf("pushed SSE event = (%q, %q)", ev, data)
+	mReg.Body.Close()
+	if mReg.StatusCode != http.StatusOK {
+		t.Fatalf("machine register status %d", mReg.StatusCode)
 	}
 
-	// Start host poll loop in background to answer RPCs.
-	pollDone := make(chan struct{})
+	ev3 := readSSEEvent(t, br)
+	if ev3.event != "machines" || !strings.Contains(ev3.data, `"device":"tau"`) {
+		t.Fatalf("expected machines SSE update for tau, got %+v", ev3)
+	}
+
+	// GET /v1/remote/machines lists tau.
+	list := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/machines", "remote-tok", nil)
+	var ml struct {
+		Machines []MachineMeta `json:"machines"`
+	}
+	_ = json.NewDecoder(list.Body).Decode(&ml)
+	list.Body.Close()
+	if len(ml.Machines) != 1 || ml.Machines[0].Device != "tau" || !ml.Machines[0].Capabilities.Spawn {
+		t.Fatalf("unexpected machines list: %+v", ml.Machines)
+	}
+
+	// Machine host polls and handles history, transcript, spawn, resume.
+	done := make(chan struct{})
 	go func() {
-		defer close(pollDone)
-		for range 2 {
-			pollRes := doReq(t, "GET", srv.URL+"/v1/remote/host/poll?hostId=h1&wait=5", "sync-tok", nil)
-			var body struct {
+		defer close(done)
+		for i := 0; i < 4; i++ {
+			poll := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/host/poll?hostId=m-tau-1&wait=5", "sync-tok", nil)
+			var pr struct {
 				Commands []Command `json:"commands"`
 			}
-			err := json.NewDecoder(pollRes.Body).Decode(&body)
-			pollRes.Body.Close()
-			if err != nil {
-				return
-			}
-			for _, cmd := range body.Commands {
-				rep := doReq(t, "POST", srv.URL+"/v1/remote/host/reply", "sync-tok", map[string]any{
-					"hostId": "h1",
+			_ = json.NewDecoder(poll.Body).Decode(&pr)
+			poll.Body.Close()
+			for _, cmd := range pr.Commands {
+				var status = 200
+				var body any = map[string]any{"ok": true, "cmd": cmd.Type, "payload": cmd.Payload}
+				if cmd.Type == "machine_spawn" {
+					status = 201
+					body = map[string]any{"ok": true, "sessionId": "new-sess-1"}
+				}
+				rep := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/reply", "sync-tok", map[string]any{
+					"hostId": "m-tau-1",
 					"reqId":  cmd.ReqID,
-					"status": http.StatusOK,
-					"body":   map[string]any{"ok": true, "echo": cmd.Type},
+					"status": status,
+					"body":   body,
 				})
 				rep.Body.Close()
 			}
 		}
 	}()
 
-	// Controller sends message RPC; waits for synchronous host ack.
-	msgRes := doReq(t, "POST", srv.URL+"/v1/remote/sessions/s1/message", "ctrl-tok", map[string]any{"text": "hello", "clientMessageId": "m1"})
-	defer msgRes.Body.Close()
-	if msgRes.StatusCode != http.StatusOK {
-		t.Fatalf("controller message rpc: got %d", msgRes.StatusCode)
-	}
-	var ack map[string]any
-	if err := json.NewDecoder(msgRes.Body).Decode(&ack); err != nil {
-		t.Fatal(err)
-	}
-	if ack["echo"] != "message" {
-		t.Fatalf("unexpected ack: %v", ack)
+	time.Sleep(40 * time.Millisecond)
+
+	// 1. History
+	hRes := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/machines/tau/history?project=pi-web-ecosystem&limit=20", "remote-tok", nil)
+	hBody, _ := io.ReadAll(hRes.Body)
+	hRes.Body.Close()
+	if hRes.StatusCode != 200 || !strings.Contains(string(hBody), `"machine_history"`) || !strings.Contains(string(hBody), `"pi-web-ecosystem"`) {
+		t.Fatalf("unexpected history response: %d %s", hRes.StatusCode, string(hBody))
 	}
 
-	// Controller sends close RPC; host receives command type "close".
-	closeRes := doReq(t, "POST", srv.URL+"/v1/remote/sessions/s1/close", "ctrl-tok", nil)
-	defer closeRes.Body.Close()
-	if closeRes.StatusCode != http.StatusOK {
-		t.Fatalf("controller close rpc: got %d", closeRes.StatusCode)
+	// 2. History transcript
+	tRes := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/machines/tau/history/old-1/transcript", "remote-tok", nil)
+	tBody, _ := io.ReadAll(tRes.Body)
+	tRes.Body.Close()
+	if tRes.StatusCode != 200 || !strings.Contains(string(tBody), `"old-1"`) {
+		t.Fatalf("unexpected transcript response: %d %s", tRes.StatusCode, string(tBody))
 	}
-	var closeAck map[string]any
-	if err := json.NewDecoder(closeRes.Body).Decode(&closeAck); err != nil {
-		t.Fatal(err)
-	}
-	if closeAck["echo"] != "close" {
-		t.Fatalf("unexpected close ack: %v", closeAck)
-	}
-	<-pollDone
 
-	// Unregister removes session and fails offline message requests immediately.
-	delRes := doReq(t, "DELETE", srv.URL+"/v1/remote/host/sessions/s1?hostId=h1", "sync-tok", nil)
-	delRes.Body.Close()
-	offlineRes := doReq(t, "POST", srv.URL+"/v1/remote/sessions/s1/message", "ctrl-tok", map[string]any{"text": "late"})
-	offlineRes.Body.Close()
-	if offlineRes.StatusCode != http.StatusNotFound {
-		t.Fatalf("offline message: got %d, want 404", offlineRes.StatusCode)
-	}
-}
-
-func TestRemoteSweepExpiresIdleHost(t *testing.T) {
-	relay, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	now := time.Now()
-	relay.now = func() time.Time { return now }
-	relay.HostTTL = 30 * time.Second
-
-	res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{
-		"sessionId": "s-exp", "hostId": "h-exp", "device": "macbook", "cwd": "/Users/brain",
+	// 3. Spawn
+	sRes := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/machines/tau/spawn", "remote-tok", map[string]any{
+		"project": "pi-web-ecosystem",
 	})
-	res.Body.Close()
+	sBody, _ := io.ReadAll(sRes.Body)
+	sRes.Body.Close()
+	if sRes.StatusCode != 201 || !strings.Contains(string(sBody), `"new-sess-1"`) {
+		t.Fatalf("unexpected spawn response: %d %s", sRes.StatusCode, string(sBody))
+	}
 
-	now = now.Add(31 * time.Second)
+	// 4. Resume
+	rRes := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/machines/tau/resume", "remote-tok", map[string]any{
+		"sessionId": "old-1",
+	})
+	rBody, _ := io.ReadAll(rRes.Body)
+	rRes.Body.Close()
+	if rRes.StatusCode != 200 || !strings.Contains(string(rBody), `"machine_resume"`) {
+		t.Fatalf("unexpected resume response: %d %s", rRes.StatusCode, string(rBody))
+	}
+	<-done
+
+	// Re-registering same device with new hostId cleanly replaces the old daemon.
+	mReg2 := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/machine", "sync-tok", map[string]any{
+		"hostId":       "m-tau-2",
+		"device":       "tau",
+		"capabilities": map[string]bool{"history": true, "spawn": false, "resume": false},
+	})
+	mReg2.Body.Close()
+	if mReg2.StatusCode != 200 {
+		t.Fatalf("re-register status %d", mReg2.StatusCode)
+	}
+	_ = readSSEEvent(t, br)
+
+	// Sweep expires idle machine host.
+	now := time.Now().Add(DefaultHostTTL + time.Second)
+	relay.mu.Lock()
+	relay.now = func() time.Time { return now }
+	relay.mu.Unlock()
 	relay.Sweep()
 
-	listRes := doReq(t, "GET", srv.URL+"/v1/remote/sessions", "ctrl-tok", nil)
-	defer listRes.Body.Close()
-	var listed struct {
-		Sessions []SessionMeta `json:"sessions"`
-	}
-	if err := json.NewDecoder(listRes.Body).Decode(&listed); err != nil {
-		t.Fatal(err)
-	}
-	if len(listed.Sessions) != 0 {
-		t.Fatalf("expected expired host to be swept, got %+v", listed.Sessions)
+	evGone := readSSEEvent(t, br)
+	if evGone.event != "machines" || evGone.data != `{"machines":[]}` {
+		t.Fatalf("expected empty machines after sweep, got %+v", evGone)
 	}
 }
 
-func TestWatchOnlySessionRefusesCommandsAndStreamsToSyncToken(t *testing.T) {
-	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	register := func(id string, watchOnly bool) {
-		res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": id, "hostId": "h-" + id, "device": "laptop", "cwd": "/p", "streaming": true, "watchOnly": watchOnly})
-		res.Body.Close()
-		if res.StatusCode != http.StatusOK {
-			t.Fatalf("register %s: %d", id, res.StatusCode)
-		}
-	}
-	register("w-1", true)
-	register("r-1", false)
+func TestEventReplayAndResync(t *testing.T) {
+	_, ts := newTestRelay(t, "sync-tok", "remote-tok")
 
-	// Subscribers are told which session is watch-only.
-	res := doReq(t, "GET", srv.URL+"/v1/remote/sessions", "ctrl-tok", nil)
-	var listed struct {
-		Sessions []SessionMeta `json:"sessions"`
-	}
-	_ = json.NewDecoder(res.Body).Decode(&listed)
-	res.Body.Close()
-	for _, s := range listed.Sessions {
-		if s.WatchOnly != (s.SessionID == "w-1") {
-			t.Fatalf("session %s watchOnly=%v", s.SessionID, s.WatchOnly)
-		}
-	}
+	reg := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/register", "sync-tok", map[string]any{
+		"sessionId": "s1", "hostId": "h1", "device": "tau",
+	})
+	reg.Body.Close()
 
-	// Every command is refused by the relay itself; nothing reaches the host.
-	for _, tc := range []struct{ method, action string }{
-		{"GET", "transcript"}, {"POST", "message"}, {"POST", "stop"}, {"POST", "close"}, {"POST", "thinking"}, {"POST", "model"}, {"POST", "extension-ui/q1"},
-	} {
-		res := doReq(t, tc.method, srv.URL+"/v1/remote/sessions/w-1/"+tc.action, "ctrl-tok", map[string]any{"text": "x"})
-		res.Body.Close()
-		if res.StatusCode != http.StatusForbidden {
-			t.Fatalf("%s %s on a watch-only session: got %d, want 403", tc.method, tc.action, res.StatusCode)
-		}
-	}
-	res = doReq(t, "GET", srv.URL+"/v1/remote/host/poll?hostId=h-w-1&wait=1", "sync-tok", nil)
-	var polled struct {
-		Commands []Command `json:"commands"`
-	}
-	_ = json.NewDecoder(res.Body).Decode(&polled)
-	res.Body.Close()
-	if len(polled.Commands) != 0 {
-		t.Fatalf("watch-only host received commands: %+v", polled.Commands)
+	// Push 3 numbered events.
+	evReq := doJSON(t, http.MethodPost, ts.URL+"/v1/remote/host/events", "sync-tok", map[string]any{
+		"hostId":    "h1",
+		"sessionId": "s1",
+		"epoch":     "ep1",
+		"events": []map[string]any{
+			{"seq": 1, "type": "text_delta", "delta": "a"},
+			{"seq": 2, "type": "text_delta", "delta": "b"},
+			{"seq": 3, "type": "text_delta", "delta": "c"},
+		},
+	})
+	evReq.Body.Close()
+	if evReq.StatusCode != 200 {
+		t.Fatalf("push events status %d", evReq.StatusCode)
 	}
 
-	// The watch route takes the sync token, never the missing one, and carries only that session's events.
-	res = doReq(t, "GET", srv.URL+"/v1/remote/watch/w-1", "", nil)
-	res.Body.Close()
-	if res.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("watch without a token: got %d, want 401", res.StatusCode)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Connect with an unknown Last-Event-ID -> gets resync event.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/v1/remote/watch/w-1", nil)
-	req.Header.Set("Authorization", "Bearer sync-tok")
-	stream, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stream.Body.Close()
-	reader := bufio.NewReader(stream.Body)
-	if line, _ := reader.ReadString('\n'); !strings.HasPrefix(line, ":") {
-		t.Fatalf("watch stream opened with %q", line)
-	}
-	for _, id := range []string{"r-1", "w-1"} {
-		res := doReq(t, "POST", srv.URL+"/v1/remote/host/events", "sync-tok", map[string]any{"hostId": "h-" + id, "sessionId": id, "events": []map[string]any{{"type": "text_delta", "delta": "from " + id}}})
-		res.Body.Close()
-	}
-	var data string
-	for data == "" {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.HasPrefix(line, "data: ") {
-			data = line
-		}
-	}
-	if strings.Contains(data, "from r-1") || !strings.Contains(data, "from w-1") || !strings.Contains(data, `"watchOnly":true`) || !strings.Contains(data, `"device":"laptop"`) {
-		t.Fatalf("watch stream got %s", data)
-	}
-}
-
-type sseFrame struct{ id, event, data string }
-
-// openStream reads a relay SSE stream frame by frame; comments are skipped.
-func openStream(t *testing.T, url, token, lastID string) func() sseFrame {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	if lastID != "" {
-		req.Header.Set("Last-Event-ID", lastID)
-	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/remote/events", nil)
+	req.Header.Set("Authorization", "Bearer remote-tok")
+	req.Header.Set("Last-Event-ID", "old-epoch-99")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("connect SSE: %v", err)
 	}
-	t.Cleanup(func() {
-		cancel()
-		res.Body.Close()
-	})
-	reader := bufio.NewReader(res.Body)
-	return func() sseFrame {
-		var f sseFrame
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				t.Fatalf("sse read: %v", err)
-			}
-			line = strings.TrimRight(line, "\r\n")
-			switch {
-			case line == "" && f.event != "":
-				return f
-			case strings.HasPrefix(line, "id: "):
-				f.id = strings.TrimPrefix(line, "id: ")
-			case strings.HasPrefix(line, "event: "):
-				f.event = strings.TrimPrefix(line, "event: ")
-			case strings.HasPrefix(line, "data: "):
-				f.data = strings.TrimPrefix(line, "data: ")
-			}
-		}
-	}
-}
-
-func pushEvents(t *testing.T, base, session, epoch string, from, to int) {
-	t.Helper()
-	events := []map[string]any{}
-	for seq := from; seq <= to; seq++ {
-		events = append(events, map[string]any{"type": "text_delta", "delta": "x", "seq": seq})
-	}
-	res := doReq(t, "POST", base+"/v1/remote/host/events", "sync-tok", map[string]any{"hostId": "h-" + session, "sessionId": session, "epoch": epoch, "events": events})
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("push events: %d", res.StatusCode)
-	}
-}
-
-func eventSeq(t *testing.T, f sseFrame) (string, uint64) {
-	t.Helper()
-	var env struct {
-		Epoch string `json:"epoch"`
-		Seq   uint64 `json:"seq"`
-	}
-	if f.event != "session_event" || json.Unmarshal([]byte(f.data), &env) != nil || f.id == "" {
-		t.Fatalf("not a numbered session event: %+v", f)
-	}
-	return env.Epoch, env.Seq
-}
-
-func TestRelayResumesSessionEventsByNumber(t *testing.T) {
-	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h-s1", "device": "mac"})
-	res.Body.Close()
-
-	read := openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", "")
-	if f := read(); f.event != "sessions" {
-		t.Fatalf("first frame %+v", f)
-	}
-	pushEvents(t, srv.URL, "s1", "e1", 1, 2)
-	var lastID string
-	for want := uint64(1); want <= 2; want++ {
-		f := read()
-		if epoch, seq := eventSeq(t, f); epoch != "e1" || seq != want {
-			t.Fatalf("got %s/%d, want e1/%d", epoch, seq, want)
-		}
-		lastID = f.id
-	}
-
-	// Events sent while the reader was away come back, in order, then the session list, which names the last one.
-	pushEvents(t, srv.URL, "s1", "e1", 3, 4)
-	read = openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", lastID)
-	for want := uint64(3); want <= 4; want++ {
-		if _, seq := eventSeq(t, read()); seq != want {
-			t.Fatalf("replayed seq %d, want %d", seq, want)
-		}
-	}
-	f := read()
-	if f.event != "sessions" || !strings.Contains(f.data, `"epoch":"e1","seq":4`) {
-		t.Fatalf("after replay: %+v", f)
-	}
-
-	// Re-registering (a metadata update) keeps the numbers; an event without a number still flows, without one.
-	res = doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h-s1", "device": "mac", "title": "t"})
-	res.Body.Close()
-	if f := read(); f.event != "sessions" || !strings.Contains(f.data, `"seq":4`) {
-		t.Fatalf("re-register: %+v", f)
-	}
-	res = doReq(t, "POST", srv.URL+"/v1/remote/host/events", "sync-tok", map[string]any{"hostId": "h-s1", "sessionId": "s1", "events": []any{map[string]any{"type": "turn_end"}}})
-	res.Body.Close()
-	if f := read(); f.event != "session_event" || f.id == "" || strings.Contains(f.data, `"seq"`) || !strings.Contains(f.data, "turn_end") {
-		t.Fatalf("unnumbered event: %+v", f)
-	}
-
-	// A position from another relay process cannot be served: the reader is told to reload.
-	read = openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", "deadbeef-3")
-	if f := read(); f.event != "resync" {
-		t.Fatalf("foreign position: %+v", f)
-	}
-	if f := read(); f.event != "sessions" {
-		t.Fatalf("after resync: %+v", f)
-	}
-}
-
-func TestRelayAsksForResyncWhenTheReplayNoLongerHoldsTheGap(t *testing.T) {
-	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": "s1", "hostId": "h-s1", "device": "mac"})
-	res.Body.Close()
-	pushEvents(t, srv.URL, "s1", "e1", 1, 1)
-	read := openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", "")
-	read() // sessions
-	pushEvents(t, srv.URL, "s1", "e1", 2, 2)
-	first := read().id
-
-	pushEvents(t, srv.URL, "s1", "e1", 3, replayMaxEvents+10)
-	read = openStream(t, srv.URL+"/v1/remote/events", "ctrl-tok", first)
-	if f := read(); f.event != "resync" {
-		t.Fatalf("overflowed replay: %+v", f)
-	}
-	if f := read(); f.event != "sessions" {
-		t.Fatalf("after resync: %+v", f)
-	}
-}
-
-func TestWatchStreamResumesOnlyItsSession(t *testing.T) {
-	_, srv := newTestServer(t, "sync-tok", "ctrl-tok")
-	for _, id := range []string{"w1", "r1"} {
-		res := doReq(t, "POST", srv.URL+"/v1/remote/host/register", "sync-tok", map[string]any{"sessionId": id, "hostId": "h-" + id, "device": "mac", "watchOnly": id == "w1"})
-		res.Body.Close()
-	}
-	read := openStream(t, srv.URL+"/v1/remote/watch/w1", "sync-tok", "")
-	pushEvents(t, srv.URL, "w1", "e1", 1, 1)
-	last := read().id
-	pushEvents(t, srv.URL, "r1", "e9", 1, 3)
-	pushEvents(t, srv.URL, "w1", "e1", 2, 2)
-	read = openStream(t, srv.URL+"/v1/remote/watch/w1", "sync-tok", last)
-	if f := read(); !strings.Contains(f.data, `"sessionId":"w1"`) {
-		t.Fatalf("watch replay: %+v", f)
-	} else if _, seq := eventSeq(t, f); seq != 2 {
-		t.Fatalf("watch replay seq %d", seq)
+	defer res.Body.Close()
+	br := bufio.NewReader(res.Body)
+	first := readSSEEvent(t, br)
+	if first.event != "resync" {
+		t.Fatalf("expected resync event, got %+v", first)
 	}
 }

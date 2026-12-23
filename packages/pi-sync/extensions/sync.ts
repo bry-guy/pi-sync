@@ -70,6 +70,28 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   let warnedConfig = false;
   let restoreNotify: (() => void) | undefined;
   let ownNotice = false;
+  // Steering and follow-up messages sent from pi-web while a turn runs. pi doesn't expose its queue,
+  // so the controller's queued bubbles come from this list until pi delivers each message.
+  let remoteQueue: Array<{ text: string; mode: "steer" | "followUp"; clientMessageId?: string }> = [];
+  // before_agent_start already reported the prompt that starts a run; its message_start is a repeat.
+  let promptReported = false;
+
+  const pushQueue = () => {
+    remoteHost?.pushEvent({
+      type: "queue_update",
+      steering: remoteQueue.filter((item) => item.mode === "steer").map((item) => item.text),
+      followUp: remoteQueue.filter((item) => item.mode === "followUp").map((item) => item.text),
+    });
+  };
+
+  /** Removes the queued remote message pi just delivered, so its pending bubble can resolve by id. */
+  const takeQueued = (text: string) => {
+    const index = remoteQueue.findIndex((item) => item.text.trim() === text.trim());
+    if (index < 0) return undefined;
+    const [item] = remoteQueue.splice(index, 1);
+    pushQueue();
+    return item;
+  };
 
   const configuredUrl = () => config.serverUrl;
 
@@ -202,6 +224,8 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     pendingQuestion = undefined;
     waitingDialog = undefined;
     pendingRemoteClientMsgId = undefined;
+    remoteQueue = [];
+    promptReported = false;
     liveParentId = null;
     restoreNotify?.();
     restoreNotify = undefined;
@@ -399,12 +423,16 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
           const content = images.length > 0
             ? [...(text ? [{ type: "text" as const, text }] : []), ...(images as any[])]
             : text;
-          pendingRemoteClientMsgId = payload.clientMessageId;
+          const queued = idle ? undefined : { text, mode: mode === "steer" ? "steer" as const : "followUp" as const, clientMessageId: payload.clientMessageId };
+          if (queued) remoteQueue.push(queued);
+          else pendingRemoteClientMsgId = payload.clientMessageId;
           try {
-            pi.sendUserMessage(content as any, idle ? undefined : { deliverAs: mode === "steer" ? "steer" : "followUp" });
+            pi.sendUserMessage(content as any, queued ? { deliverAs: queued.mode } : undefined);
+            if (queued) pushQueue();
             notify(ctx, "Remote prompt received from pi-web.", "info");
             return { status: 200, body: { ok: true } };
           } catch (error) {
+            if (queued) remoteQueue = remoteQueue.filter((item) => item !== queued);
             pendingRemoteClientMsgId = undefined;
             return { status: 409, body: { error: "send_failed", message: error instanceof Error ? error.message : String(error) } };
           }
@@ -557,8 +585,10 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event) => {
     if (!remoteHost || (event as { messageType?: string }).messageType === "custom") return;
-    const clientMessageId = pendingRemoteClientMsgId;
+    // A follow-up can start its own run; it then arrives here rather than as a mid-run message.
+    const clientMessageId = pendingRemoteClientMsgId ?? takeQueued(event.prompt ?? "")?.clientMessageId;
     pendingRemoteClientMsgId = undefined;
+    promptReported = true;
     remoteHost.pushEvent({
       type: "user_message",
       text: event.prompt ?? "",
@@ -571,7 +601,27 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   pi.on("message_start", async (event, ctx) => {
     if (!remoteHost) return;
     const role = (event as { message?: { role?: string } }).message?.role;
+    if (role === "user") {
+      if (promptReported) {
+        promptReported = false;
+        return;
+      }
+      // A steering or follow-up message pi delivered mid-run, from pi-web or the local terminal.
+      const content = (event as { message?: { content?: unknown } }).message?.content;
+      const text = extractMessageText(content);
+      const images = Array.isArray(content) ? content.filter((block) => (block as { type?: string })?.type === "image") : [];
+      const queued = takeQueued(text);
+      remoteHost.pushEvent({
+        type: "user_message",
+        text,
+        images,
+        ...(queued?.clientMessageId ? { clientMessageId: queued.clientMessageId } : {}),
+        at: Date.now(),
+      });
+      return;
+    }
     if (role === "assistant") {
+      promptReported = false;
       liveParentId = ctx.sessionManager.getLeafId?.() ?? null;
       remoteHost.pushEvent({ type: "message_start", role: "assistant", parentId: liveParentId });
     }
@@ -639,6 +689,12 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     remoteHost.updateMeta(patch);
     remoteHost.pushEvent({ type: "session_meta", ...patch });
     remoteHost.pushEvent({ type: "turn_end", ok: true });
+    // Settled means pi delivered or dropped everything queued (for example after a stop).
+    promptReported = false;
+    if (remoteQueue.length) {
+      remoteQueue = [];
+      pushQueue();
+    }
   });
 
   pi.on("session_before_switch", async (_event, ctx) => {

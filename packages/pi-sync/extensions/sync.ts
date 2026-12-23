@@ -16,6 +16,16 @@ const ASK_USER_ANSWER = "ask-user-question:answer";
 const ASK_USER_ANSWER_RESULT = "ask-user-question:answer-result";
 const ASK_USER_BLOCKED = "ask-user-question:blocked";
 
+// Built-in commands a remote controller can run. pi doesn't dispatch built-ins from
+// sendUserMessage, so each one is mapped onto an extension API below.
+const REMOTE_BUILTINS = [
+  { name: "reload", description: "Reload extensions, skills, prompts, and resources", source: "pi" },
+  { name: "compact", description: "Manually compact the session context", argumentHint: "[instructions]", source: "pi" },
+  { name: "name", description: "Set the session display name", argumentHint: "<name>", source: "pi" },
+  { name: "model", description: "Select model", argumentHint: "<provider/model>", source: "pi" },
+  { name: "session", description: "Show session info and stats", source: "pi" },
+] as const;
+
 function extractMessageText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -58,16 +68,46 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   let pendingRemoteClientMsgId: string | undefined;
   let liveParentId: string | null = null;
   let warnedConfig = false;
+  let restoreNotify: (() => void) | undefined;
+  let ownNotice = false;
 
   const configuredUrl = () => config.serverUrl;
 
   const notify = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info") => {
     if (!ctx.hasUI) return;
+    ownNotice = true;
     try {
       ctx.ui.notify(message, level);
     } catch {
       // Stale ctx during teardown.
+    } finally {
+      ownNotice = false;
     }
+  };
+
+  // ctx.ui is the runner's single UI object, so wrapping notify here also sees
+  // other extensions' notices (for example /agy doctor output) and mirrors them
+  // to the controller. pi-sync's own status notices stay local.
+  const forwardNotices = (ctx: ExtensionContext) => {
+    restoreNotify?.();
+    restoreNotify = undefined;
+    const ui = ctx.ui as { notify?: (message: string, level?: string) => void };
+    const original = ui.notify;
+    if (typeof original !== "function") return;
+    const wrapped = function (this: unknown, message: string, level?: string) {
+      if (!ownNotice && remoteHost) {
+        remoteHost.pushEvent({ type: "notify", message: String(message ?? ""), level: level || "info" });
+      }
+      return original.call(this, message, level);
+    };
+    try {
+      ui.notify = wrapped;
+    } catch {
+      return;
+    }
+    restoreNotify = () => {
+      if (ui.notify === wrapped) ui.notify = original;
+    };
   };
 
   const modelLabel = (ctx: ExtensionContext): string | undefined => {
@@ -163,6 +203,8 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     waitingDialog = undefined;
     pendingRemoteClientMsgId = undefined;
     liveParentId = null;
+    restoreNotify?.();
+    restoreNotify = undefined;
     setRemoteStatus(prevCtx, undefined);
     if (active) await active.stop().catch(() => undefined);
   };
@@ -214,6 +256,82 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     });
   };
 
+  const remoteCommands = () => {
+    const result: Array<{ name: string; description?: string; argumentHint?: string; source: string }> = REMOTE_BUILTINS.map((c) => ({ ...c }));
+    const seen = new Set(result.map((c) => c.name));
+    for (const command of pi.getCommands()) {
+      if (seen.has(command.name)) continue;
+      seen.add(command.name);
+      result.push({ name: command.name, ...(command.description ? { description: command.description } : {}), source: String(command.source) });
+    }
+    return result;
+  };
+
+  const sessionSummary = (ctx: ExtensionContext) => {
+    const context = contextSnapshot(ctx);
+    const lines = [
+      `Device: ${deviceLabel}`,
+      `Directory: ${ctx.cwd}`,
+      `Session: ${ctx.sessionManager.getSessionId()}`,
+      `Model: ${modelLabel(ctx) ?? "none"} (thinking ${String(pi.getThinkingLevel?.() ?? "off")})`,
+      context.percent != null ? `Context: ${context.percent}% of ${context.window} tokens` : "Context: unknown",
+      `Entries: ${ctx.sessionManager.getBranch().length}`,
+    ];
+    const file = ctx.sessionManager.getSessionFile?.();
+    if (file) lines.push(`File: ${file}`);
+    return lines.join("\n");
+  };
+
+  const runRemoteCommand = async (ctx: ExtensionContext, payload: RemoteMessagePayload) => {
+    const text = typeof payload.text === "string" ? payload.text.trim() : "";
+    const match = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
+    if (!match) return { status: 400, body: { error: "invalid_slash_command", message: "Commands start with /." } };
+    const [, name, rawArgs = ""] = match;
+    const args = rawArgs.trim();
+    const idle = ctx.isIdle();
+    const busy = { status: 409, body: { error: "command_busy", message: `Wait for the current response to finish before running /${name}.` } };
+    switch (name) {
+      case "reload":
+        if (!idle) return busy;
+        // Reply first: the reload tears down this extension and its relay connection.
+        setTimeout(() => {
+          try {
+            pi.sendUserMessage("/remote reload", { expandPromptTemplates: true });
+          } catch {
+            // The session ended before the reload ran.
+          }
+        }, 150);
+        return { status: 200, body: { action: "notice", title: "Reload", message: `Reloading on ${deviceLabel}. The session reconnects in a few seconds.` } };
+      case "compact":
+        if (!idle) return busy;
+        ctx.compact(args ? { customInstructions: args } : undefined);
+        return { status: 200, body: { action: "notice", title: "Compact", message: "Compaction started." } };
+      case "name":
+        if (!args) return { status: 400, body: { error: "command_usage", message: "Usage: /name <name>" } };
+        pi.setSessionName(args);
+        return { status: 200, body: { action: "notice", title: "Name", message: `Session renamed to “${args}”.` } };
+      case "model":
+        return { status: 200, body: { action: "model-picker" } };
+      case "session":
+        return { status: 200, body: { action: "notice", title: "Session", message: sessionSummary(ctx) } };
+    }
+    const command = pi.getCommands().find((c) => c.name === name);
+    if (!command) {
+      return { status: 400, body: { error: "unknown_slash_command", message: `/${name} isn't available remotely on ${deviceLabel}.` } };
+    }
+    if (command.source === "extension") {
+      // Extension commands run outside a turn, so pi only accepts them while idle.
+      if (!idle) return busy;
+      pi.sendUserMessage(text, { expandPromptTemplates: true });
+      return { status: 200, body: { action: "notice", title: `/${name}`, message: `Ran /${name} on ${deviceLabel}.` } };
+    }
+    // Skills and prompt templates expand into a prompt, so they queue like a message.
+    const mode = payload.mode === "steer" || payload.mode === "followUp" ? payload.mode : "prompt";
+    if (!idle && mode === "prompt") return busy;
+    pi.sendUserMessage(text, idle ? { expandPromptTemplates: true } : { expandPromptTemplates: true, deliverAs: mode === "steer" ? "steer" : "followUp" });
+    return { status: 200, body: { action: "notice", notice: false, message: "" } };
+  };
+
   const unsavedMessage = (host: RemoteHost, ctx: ExtensionContext) => {
     const message = host.streamingMessage();
     if (!message || (message.ended && ctx.sessionManager.getLeafId?.() !== message.parentId)) return null;
@@ -226,6 +344,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     if (!url || !ctx.hasUI) return;
     const sessionId = ctx.sessionManager.getSessionId();
     remoteCtx = ctx;
+    forwardNotices(ctx);
     const host: RemoteHost = new RemoteHost({
       baseUrl: url,
       token: process.env.PI_SYNC_TOKEN?.trim() || undefined,
@@ -265,6 +384,8 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
           };
         },
         onMessage: async (payload: RemoteMessagePayload) => {
+          if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
+          if (payload.op === "command") return runRemoteCommand(ctx, payload);
           const text = typeof payload.text === "string" ? payload.text : "";
           const images = Array.isArray(payload.images) ? payload.images : [];
           if (!text.trim() && images.length === 0) {
@@ -401,6 +522,11 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         notify(ctx, "Remote control disabled for this session.", "info");
         return;
       }
+      if (sub === "reload") {
+        // Lets a remote controller reach pi's built-in reload, which needs a command context.
+        await ctx.reload();
+        return;
+      }
       if (sub === "status" || sub === "") {
         const state = remoteHost ? remoteHost.getStatus() : "off";
         const project = detectProject(ctx);
@@ -408,7 +534,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         notify(ctx, `Remote control: ${state} (device “${deviceLabel}”${suffix}). Use /remote on or /remote off.`, "info");
         return;
       }
-      notify(ctx, "Usage: /remote [on|off|status]", "error");
+      notify(ctx, "Usage: /remote [on|off|status|reload]", "error");
     },
   });
 

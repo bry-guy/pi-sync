@@ -29,6 +29,8 @@ export interface RemoteReply {
 }
 
 export interface RemoteMessagePayload {
+  /** Slash-command channel over the message route: "commands" lists them, "command" runs `text`. Absent = a prompt. */
+  op?: "commands" | "command";
   text?: string;
   mode?: "prompt" | "steer" | "followUp";
   images?: unknown[];

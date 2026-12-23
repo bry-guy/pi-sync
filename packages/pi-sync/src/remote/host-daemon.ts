@@ -15,6 +15,7 @@ import type {
   MachineTranscriptPayload,
 } from "../protocol.js";
 import type { RemoteHostStatus, RemoteReply } from "./host.js";
+import { trimTranscriptEntries } from "./transcript.js";
 
 const execFile = promisify(execFileCb);
 
@@ -548,6 +549,7 @@ export class MachineHostDaemon {
     }
     const branch = resolveSessionBranch(parsed);
     const project = found.summary.project ?? projectFromEntries(branch as Array<{ type?: string; customType?: string; data?: Record<string, unknown> }>);
+    const trimmed = trimTranscriptEntries(branch);
     return {
       status: 200,
       body: {
@@ -559,7 +561,10 @@ export class MachineHostDaemon {
         model: found.summary.model ?? null,
         streaming: false,
         archived: true,
-        entries: branch,
+        entries: trimmed.entries,
+        ...(trimmed.truncated
+          ? { truncated: true, omittedEntries: trimmed.omittedEntries, totalEntries: trimmed.totalEntries }
+          : {}),
       },
     };
   }
@@ -786,7 +791,7 @@ export class MachineHostDaemon {
 
   private async postReply(reqId: string, reply: RemoteReply): Promise<void> {
     try {
-      await this.fetchImpl(`${this.baseUrl}/v1/remote/host/reply`, {
+      const res = await this.fetchImpl(`${this.baseUrl}/v1/remote/host/reply`, {
         method: "POST",
         headers: this.headers(true),
         body: JSON.stringify({
@@ -796,6 +801,18 @@ export class MachineHostDaemon {
           body: reply.body,
         }),
       });
+      if (res.status === 413) {
+        await this.fetchImpl(`${this.baseUrl}/v1/remote/host/reply`, {
+          method: "POST",
+          headers: this.headers(true),
+          body: JSON.stringify({
+            hostId: this.hostId,
+            reqId,
+            status: 413,
+            body: { error: "payload_too_large", message: "Remote reply exceeded relay size limit." },
+          }),
+        });
+      }
     } catch {
       // Controller RPC will time out if unreachable.
     }

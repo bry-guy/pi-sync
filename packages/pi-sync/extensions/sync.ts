@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { configPaths, defaultDeviceLabel, loadConfig } from "../src/config.js";
 import { projectFromEntries, projectOfCwd } from "../src/projects.js";
 import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type RemoteMessagePayload } from "../src/remote/host.js";
+import { trimTranscriptEntries } from "../src/remote/transcript.js";
 
 const REMOTE_ENTRY = "pi-remote-control";
 const ALL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
@@ -242,21 +243,27 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         setRemoteStatus(ctx, status);
       },
       handlers: {
-        onTranscript: () => ({
-          status: 200,
-          body: {
-            sessionId,
-            device: deviceLabel,
-            cwd: ctx.cwd,
-            ...remoteStatePatch(ctx),
-            model: modelLabel(ctx) ?? null,
-            streaming: !ctx.isIdle(),
-            pendingQuestion: pendingQuestion ?? null,
-            waitingDialog: waitingDialog ?? null,
-            entries: ctx.sessionManager.getBranch(),
-            streamingMessage: unsavedMessage(host, ctx),
-          },
-        }),
+        onTranscript: () => {
+          const trimmed = trimTranscriptEntries(ctx.sessionManager.getBranch());
+          return {
+            status: 200,
+            body: {
+              sessionId,
+              device: deviceLabel,
+              cwd: ctx.cwd,
+              ...remoteStatePatch(ctx),
+              model: modelLabel(ctx) ?? null,
+              streaming: !ctx.isIdle(),
+              pendingQuestion: pendingQuestion ?? null,
+              waitingDialog: waitingDialog ?? null,
+              entries: trimmed.entries,
+              ...(trimmed.truncated
+                ? { truncated: true, omittedEntries: trimmed.omittedEntries, totalEntries: trimmed.totalEntries }
+                : {}),
+              streamingMessage: unsavedMessage(host, ctx),
+            },
+          };
+        },
         onMessage: async (payload: RemoteMessagePayload) => {
           const text = typeof payload.text === "string" ? payload.text : "";
           const images = Array.isArray(payload.images) ? payload.images : [];

@@ -347,11 +347,23 @@ export class RemoteHost {
       reply = { status: 500, body: { error: "host_error", message: error instanceof Error ? error.message : String(error) } };
     }
     try {
-      await this.fetchImpl(`${this.baseUrl}/v1/remote/host/reply`, {
+      const res = await this.fetchImpl(`${this.baseUrl}/v1/remote/host/reply`, {
         method: "POST",
         headers: this.headers(true),
         body: JSON.stringify({ hostId: this.hostId, reqId: cmd.reqId, status: reply.status, body: reply.body }),
       });
+      if (res.status === 413) {
+        await this.fetchImpl(`${this.baseUrl}/v1/remote/host/reply`, {
+          method: "POST",
+          headers: this.headers(true),
+          body: JSON.stringify({
+            hostId: this.hostId,
+            reqId: cmd.reqId,
+            status: 413,
+            body: { error: "payload_too_large", message: "Remote reply exceeded relay size limit." },
+          }),
+        });
+      }
     } catch {
       // Controller will time out if the relay dropped.
     }

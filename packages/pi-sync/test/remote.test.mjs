@@ -205,7 +205,7 @@ test("RemoteHost numbers its events and a transcript names the last one it holds
 });
 
 // Channel names are spelled out rather than imported from the extension: they are other packages' contracts.
-test("extension relays an ask_user_question prompt, its answer, and pi-summarize working text", async () => {
+test("extension relays an ask_user_question prompt, its answer, and pi-summarize working text, and lists models", async () => {
   const relay = await startMockRelay();
   const agentDir = mkdtempSync(join(tmpdir(), "pi-sync-ext-"));
   const env = {
@@ -243,6 +243,9 @@ test("extension relays an ask_user_question prompt, its answer, and pi-summarize
     hasUI: true,
     cwd: agentDir,
     ui: { notify: () => {}, setStatus: () => {} },
+    model: { provider: "antigravity", id: "gemini-4-neon", name: "Gemini Neon" },
+    scopedModels: [],
+    modelRegistry: { getAvailable: () => [{ provider: "anthropic", id: "opus", name: "Opus" }, { provider: "openrouter", id: "other" }] },
     isIdle: () => false,
     sessionManager: {
       getSessionId: () => "s-ask",
@@ -287,6 +290,17 @@ test("extension relays an ask_user_question prompt, its answer, and pi-summarize
     assert.deepEqual(received.answers, answers);
     await until(() => relay.receivedEvents.some((e) => e.type === "ask_user_cleared"));
     assert.equal(relay.receivedEvents.find((e) => e.type === "ask_user_cleared")?.toolCallId, "tc-1");
+
+    const listModels = async (reqId) => {
+      relay.enqueue({ reqId, sessionId: "s-ask", type: "message", payload: { op: "models" } });
+      await until(() => relay.replies.has(reqId));
+      return relay.replies.get(reqId)?.body?.models;
+    };
+    const neon = { id: "antigravity/gemini-4-neon", provider: "antigravity", label: "Gemini Neon" };
+    const opus = { id: "anthropic/opus", provider: "anthropic", label: "Opus" };
+    assert.deepEqual(await listModels("m1"), [opus, { id: "openrouter/other", provider: "openrouter", label: "other" }, neon]);
+    ctx.scopedModels = [{ model: ctx.model }, { model: { provider: "anthropic", id: "opus", name: "Opus" } }];
+    assert.deepEqual(await listModels("m2"), [neon, opus]);
   } finally {
     await fire("session_shutdown");
     setEnv(savedEnv);

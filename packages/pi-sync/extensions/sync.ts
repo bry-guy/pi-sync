@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { configPaths, defaultDeviceLabel, loadConfig } from "../src/config.js";
 import { projectFromEntries, projectOfCwd } from "../src/projects.js";
 import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type RemoteMessagePayload } from "../src/remote/host.js";
+import { readRemoteFile } from "../src/remote/files.js";
 import { trimTranscriptEntries } from "../src/remote/transcript.js";
 
 const REMOTE_ENTRY = "pi-remote-control";
@@ -410,6 +411,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         onMessage: async (payload: RemoteMessagePayload) => {
           if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
           if (payload.op === "command") return runRemoteCommand(ctx, payload);
+          if (payload.op === "read_file") return readRemoteFile(ctx.cwd, payload.path);
           const text = typeof payload.text === "string" ? payload.text : "";
           const images = Array.isArray(payload.images) ? payload.images : [];
           if (!text.trim() && images.length === 0) {

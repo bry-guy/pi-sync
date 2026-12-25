@@ -294,6 +294,21 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     return result;
   };
 
+  /** The models this session can use: its scoped set, as /model shows first, or everything available. */
+  const remoteModels = (ctx: ExtensionContext) => {
+    const scoped = (ctx.scopedModels ?? []).map((entry) => entry.model);
+    const models = scoped.length ? scoped : ctx.modelRegistry.getAvailable();
+    const seen = new Set<string>();
+    const result: Array<{ id: string; provider: string; label: string }> = [];
+    for (const model of ctx.model ? [...models, ctx.model] : models) {
+      const id = `${model.provider}/${model.id}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      result.push({ id, provider: model.provider, label: model.name || model.id });
+    }
+    return result;
+  };
+
   const sessionSummary = (ctx: ExtensionContext) => {
     const context = contextSnapshot(ctx);
     const lines = [
@@ -412,6 +427,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         },
         onMessage: async (payload: RemoteMessagePayload) => {
           if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
+          if (payload.op === "models") return { status: 200, body: { models: remoteModels(ctx) } };
           if (payload.op === "command") return runRemoteCommand(ctx, payload);
           if (payload.op === "read_file") return readRemoteFile(ctx.cwd, payload.path);
           const text = typeof payload.text === "string" ? payload.text : "";

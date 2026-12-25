@@ -56,6 +56,21 @@ test("readRemoteFile serves allowed files in cwd as base64 and blocks secrets, t
     assert.equal(readRemoteFile(work, "docs", { allowedRoots: [work] }).status, 400);
     assert.equal(readRemoteFile(work, "", { allowedRoots: [work] }).status, 400);
     assert.equal(readRemoteFile(work, "big.bin", { allowedRoots: [work], maxBytes: 32 }).status, 413);
+
+    // 6. Intentional repo symlink pointing inside user's home (e.g. facts -> ~/.local/share/...) is allowed,
+    //    while a symlink pointing to a sensitive file inside home is still blocked.
+    const fakeHome = join(root, "fakehome");
+    mkdirSync(join(fakeHome, ".local", "share", "facts"), { recursive: true });
+    mkdirSync(join(fakeHome, ".ssh"), { recursive: true });
+    writeFileSync(join(fakeHome, ".local", "share", "facts", "deck.html"), htmlContent, "utf8");
+    writeFileSync(join(fakeHome, ".ssh", "id_ed25519"), "SECRET KEY\n", "utf8");
+    symlinkSync(join(fakeHome, ".local", "share", "facts"), join(work, "facts"));
+    symlinkSync(join(fakeHome, ".ssh", "id_ed25519"), join(work, "key-link.txt"));
+
+    const viaSymlink = readRemoteFile(work, join(work, "facts", "deck.html"), { homeDir: fakeHome });
+    assert.equal(viaSymlink.status, 200);
+    assert.equal(viaSymlink.body.name, "deck.html");
+    assert.equal(readRemoteFile(work, join(work, "key-link.txt"), { homeDir: fakeHome }).status, 403);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

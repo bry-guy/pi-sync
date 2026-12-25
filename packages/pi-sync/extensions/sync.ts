@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { configPaths, defaultDeviceLabel, loadConfig } from "../src/config.js";
 import { projectFromEntries, projectOfCwd } from "../src/projects.js";
 import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type RemoteMessagePayload } from "../src/remote/host.js";
+import { AgyLogin } from "../src/remote/agy-login.js";
 import { readRemoteFile } from "../src/remote/files.js";
 import { trimTranscriptEntries } from "../src/remote/transcript.js";
 
@@ -65,6 +66,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   const deviceLabel = config.deviceLabel || defaultDeviceLabel(agentDir);
 
   let remoteHost: RemoteHost | undefined;
+  const agyLogin = new AgyLogin();
   let remoteCtx: ExtensionContext | undefined;
   let pendingQuestion: { toolCallId: string; questions: unknown[] } | undefined;
   let waitingDialog: string | undefined;
@@ -221,6 +223,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
 
   const stopRemoteHost = async (ctx?: ExtensionContext) => {
     const active = remoteHost;
+    agyLogin.stop();
     const prevCtx = ctx ?? remoteCtx;
     remoteHost = undefined;
     remoteCtx = undefined;
@@ -428,6 +431,11 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         onMessage: async (payload: RemoteMessagePayload) => {
           if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
           if (payload.op === "models") return { status: 200, body: { models: remoteModels(ctx) } };
+          if (payload.op === "agy_status") return agyLogin.status();
+          if (payload.op === "agy_login") return agyLogin.start();
+          if (payload.op === "agy_code") return agyLogin.code(payload.loginId, payload.code);
+          if (payload.op === "agy_login_state") return agyLogin.state(payload.loginId);
+          if (payload.op === "agy_cancel") return agyLogin.cancel(payload.loginId);
           if (payload.op === "command") return runRemoteCommand(ctx, payload);
           if (payload.op === "read_file") return readRemoteFile(ctx.cwd, payload.path);
           const text = typeof payload.text === "string" ? payload.text : "";

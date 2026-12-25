@@ -75,6 +75,7 @@ export function mimeTypeForPath(filePath: string): string {
 export interface ReadRemoteFileOptions {
   maxBytes?: number;
   allowedRoots?: string[];
+  symlinkRoots?: string[];
   homeDir?: string;
 }
 
@@ -108,12 +109,27 @@ export function readRemoteFile(
     join(home, ".agents"),
     join(home, ".pi", "agent", "pi-projects"),
   ];
-  const realRoots = rawRoots
+  const lexicalRoots = rawRoots
+    .filter((root): root is string => typeof root === "string" && root.trim().length > 0)
+    .map((root) => resolve(root));
+  const realRoots = lexicalRoots
+    .map((root) => safeRealpath(root))
+    .filter((root): root is string => Boolean(root));
+
+  // Allow intentional in-workspace symlinks (e.g. repo/facts -> ~/.local/share/...) whose target
+  // stays inside safe user/temp roots, while still blocking escapes to system dirs or credentials.
+  const rawSymlinkRoots = options.symlinkRoots ?? (options.allowedRoots ? options.allowedRoots : [home, tmpdir(), "/tmp", ...rawRoots]);
+  const realSymlinkRoots = rawSymlinkRoots
     .filter((root): root is string => typeof root === "string" && root.trim().length > 0)
     .map((root) => safeRealpath(root))
     .filter((root): root is string => Boolean(root));
 
-  if (!realRoots.some((root) => isWithinRoot(realTarget, root)) || isSensitivePath(realTarget)) {
+  const inAllowedReal = realRoots.some((root) => isWithinRoot(realTarget, root));
+  const inAllowedSymlink =
+    lexicalRoots.some((root) => isWithinRoot(candidate, root))
+    && realSymlinkRoots.some((root) => isWithinRoot(realTarget, root));
+
+  if ((!inAllowedReal && !inAllowedSymlink) || isSensitivePath(candidate) || isSensitivePath(realTarget)) {
     return { status: 403, body: { error: "file_forbidden", message: "Access to this path is not allowed." } };
   }
 

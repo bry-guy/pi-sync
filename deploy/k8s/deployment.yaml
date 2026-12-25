@@ -33,7 +33,7 @@ spec:
       containers:
         - name: pi-syncd
           # Pinned by scripts/deploy.sh on each push to main; roll back by reverting that deploy commit.
-          image: ghcr.io/bry-guy/pi-syncd@sha256:d152ddab278c7345d8c0b109dcba5ea96c35949f04610ac4471d93a305fedbcd
+          image: ghcr.io/bry-guy/pi-syncd@sha256:79b8e0ddd8ba25f315c73c46624d6838fd793f219461fc2530774bb91446204f
           imagePullPolicy: IfNotPresent
           env:
             - name: PI_SYNC_LISTEN

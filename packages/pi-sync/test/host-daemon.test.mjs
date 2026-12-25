@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { encodeSessionDir, MachineHostDaemon } from "../dist/src/index.js";
+import { buildHerdrPaneCommand, encodeSessionDir, MachineHostDaemon, spawnInHerdr } from "../dist/src/index.js";
 
 function setupEnv() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-sync-host-")));
@@ -158,4 +158,50 @@ test("MachineHostDaemon enforces allowSpawn and directory allowlist, supports Ch
   assert.equal(res.status, 200);
   assert.equal(res.body.sessionId, "sess-old");
   assert.equal(spawned[2].sessionFile, sampleFile);
+});
+
+test("spawnInHerdr passes pi --session as a single shell-quoted command arg to herdr pane run", async () => {
+  assert.equal(
+    buildHerdrPaneCommand("pi", "/tmp/a b/it's.jsonl"),
+    `'pi' --session '/tmp/a b/it'\\''s.jsonl'`,
+  );
+
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-sync-herdr-")));
+  const logFile = join(root, "calls.jsonl");
+  const fakeHerdr = join(root, "fake-herdr");
+  writeFileSync(
+    fakeHerdr,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+if (args[0] === "workspace" && args[1] === "list") {
+  console.log(JSON.stringify({ result: { workspaces: [{ workspace_id: "w2", label: "alpha" }] } }));
+} else if (args[0] === "tab" && args[1] === "create") {
+  console.log(JSON.stringify({ result: { tab: { tab_id: "w2:t9" }, root_pane: { pane_id: "w2:p9" } } }));
+} else if (args[0] === "pane" && args[1] === "run") {
+  if (args.includes("--session")) {
+    console.error("error: session name cannot be longer than 64 bytes");
+    process.exit(2);
+  }
+  console.log(JSON.stringify({ result: { ok: true } }));
+}
+`,
+  );
+  chmodSync(fakeHerdr, 0o755);
+
+  const sessionFile = "/Users/brain/.pi/agent/sessions/--very-long-encoded-project-dir-name--/1798161642269_sess.jsonl";
+  const handle = await spawnInHerdr({
+    cwd: root,
+    sessionFile,
+    sessionId: "sess",
+    project: "alpha",
+    piBin: "pi",
+    herdrBin: fakeHerdr,
+  });
+
+  assert.deepEqual(handle, { workspaceId: "w2", tabId: "w2:t9", paneId: "w2:p9" });
+  const calls = readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2], ["pane", "run", "w2:p9", `'pi' --session '${sessionFile}'`]);
 });

@@ -140,6 +140,11 @@ export function resolveSessionBranch(entries: Array<Record<string, unknown>>): A
   return chain;
 }
 
+export function buildHerdrPaneCommand(piBin: string, sessionFile: string): string {
+  const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+  return `${quote(piBin || "pi")} --session ${quote(sessionFile)}`;
+}
+
 /** Default spawner: launches `pi --session <file>` inside a real Herdr tab/pane with remote control enabled. */
 export async function spawnInHerdr(target: SpawnTarget): Promise<SpawnedHandle> {
   const herdr = target.herdrBin || "herdr";
@@ -211,8 +216,10 @@ export async function spawnInHerdr(target: SpawnTarget): Promise<SpawnedHandle> 
     throw new Error("Herdr did not return a pane_id for the new tab.");
   }
 
-  // Strictly invoke fixed pi binary with fixed --session argv (never arbitrary shell commands).
-  await execFile(herdr, ["pane", "run", paneId, target.piBin || "pi", "--session", target.sessionFile], { timeout: 10_000 });
+  // Pass the command as one shell-quoted string so herdr's own global --session flag does not swallow pi's --session arg.
+  await execFile(herdr, ["pane", "run", paneId, buildHerdrPaneCommand(target.piBin || "pi", target.sessionFile)], {
+    timeout: 10_000,
+  });
   return { workspaceId, tabId, paneId };
 }
 

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import piSyncExtension from "../dist/extensions/sync.js";
 import { RemoteHost } from "../dist/src/index.js";
 
 function startMockRelay() {
@@ -196,5 +201,96 @@ test("RemoteHost numbers its events and a transcript names the last one it holds
   } finally {
     await host.stop();
     await relay.close();
+  }
+});
+
+// Channel names are spelled out rather than imported from the extension: they are other packages' contracts.
+test("extension relays an ask_user_question prompt, its answer, and pi-summarize working text", async () => {
+  const relay = await startMockRelay();
+  const agentDir = mkdtempSync(join(tmpdir(), "pi-sync-ext-"));
+  const env = {
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_SYNC_URL: relay.url,
+    PI_SYNC_SERVER_URL: relay.url,
+    PI_SYNC_TOKEN: "sync-tok",
+    PI_SYNC_REMOTE_CONTROL: "on",
+    PI_ROLE: undefined,
+  };
+  const savedEnv = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  const setEnv = (values) => {
+    for (const [key, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  const until = async (check) => {
+    for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 15));
+  };
+
+  const bus = new EventEmitter();
+  const handlers = new Map();
+  const pi = {
+    on: (name, handler) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    events: {
+      on: (name, handler) => { bus.on(name, handler); return () => bus.off(name, handler); },
+      emit: (name, payload) => bus.emit(name, payload),
+    },
+    registerCommand: () => {},
+    getCommands: () => [],
+    getThinkingLevel: () => "off",
+  };
+  const ctx = {
+    hasUI: true,
+    cwd: agentDir,
+    ui: { notify: () => {}, setStatus: () => {} },
+    isIdle: () => false,
+    sessionManager: {
+      getSessionId: () => "s-ask",
+      getBranch: () => [],
+      getEntries: () => [],
+      getSessionName: () => "dx",
+      getSessionFile: () => undefined,
+    },
+  };
+  const fire = async (name) => {
+    for (const handler of handlers.get(name) ?? []) await handler({}, ctx);
+  };
+
+  try {
+    setEnv(env);
+    piSyncExtension(pi);
+    await fire("session_start");
+    await until(() => relay.registered);
+    assert.equal(relay.registered?.sessionId, "s-ask");
+
+    const questions = [{ question: "Pick one?", header: "One", multiSelect: false, options: [{ label: "A", description: "", hasPreview: false }, { label: "B", description: "", hasPreview: false }] }];
+    const answers = [{ questionIndex: 0, optionIndexes: [1] }];
+    let received;
+    bus.on("rpiv:ask-user:answer", (payload) => {
+      received = payload;
+      bus.emit("rpiv:ask-user:answer-result", { ok: true, requestId: payload.requestId });
+      bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId: payload.toolCallId });
+    });
+
+    bus.emit("pi-summarize:working", { text: "Reading files…" });
+    bus.emit("rpiv:ask-user:prompt", { toolCallId: "tc-1", questions });
+    await until(() => relay.receivedEvents.some((e) => e.type === "ask_user_prompt"));
+    assert.equal(relay.receivedEvents.find((e) => e.type === "working_message")?.message, "Reading files…");
+    const prompt = relay.receivedEvents.find((e) => e.type === "ask_user_prompt");
+    assert.equal(prompt?.toolCallId, "tc-1");
+    assert.deepEqual(prompt.questions, questions);
+
+    relay.enqueue({ reqId: "a1", sessionId: "s-ask", type: "answer_question", payload: { requestId: "tc-1", body: { toolCallId: "tc-1", answers } } });
+    await until(() => relay.replies.has("a1"));
+    assert.equal(relay.replies.get("a1")?.status, 200);
+    assert.equal(received.toolCallId, "tc-1");
+    assert.deepEqual(received.answers, answers);
+    await until(() => relay.receivedEvents.some((e) => e.type === "ask_user_cleared"));
+    assert.equal(relay.receivedEvents.find((e) => e.type === "ask_user_cleared")?.toolCallId, "tc-1");
+  } finally {
+    await fire("session_shutdown");
+    setEnv(savedEnv);
+    await relay.close();
+    rmSync(agentDir, { recursive: true, force: true });
   }
 });

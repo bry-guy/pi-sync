@@ -10,12 +10,14 @@ import { trimTranscriptEntries } from "../src/remote/transcript.js";
 
 const REMOTE_ENTRY = "pi-remote-control";
 const ALL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
-const SUMMARIZE_WORKING = "pi-summarize:working-message";
+// Channel names belong to the packages that emit them (pi-summarize, @juicesharp/rpiv-ask-user-question);
+// a wrong name fails silently.
+const SUMMARIZE_WORKING = "pi-summarize:working";
 const SUMMARIZE_ACTIVITY = "pi-summarize:activity";
-const ASK_USER_PROMPT = "ask-user-question:prompt";
-const ASK_USER_ANSWER = "ask-user-question:answer";
-const ASK_USER_ANSWER_RESULT = "ask-user-question:answer-result";
-const ASK_USER_BLOCKED = "ask-user-question:blocked";
+const ASK_USER_PROMPT = "rpiv:ask-user:prompt";
+const ASK_USER_ANSWER = "rpiv:ask-user:answer";
+const ASK_USER_ANSWER_RESULT = "rpiv:ask-user:answer-result";
+const ASK_USER_BLOCKED = "rpiv:ask-user:blocked";
 
 // Built-in commands a remote controller can run. pi doesn't dispatch built-ins from
 // sendUserMessage, so each one is mapped onto an extension API below.

@@ -29,8 +29,10 @@ export interface RemoteReply {
 }
 
 export interface RemoteMessagePayload {
-  /** Control channel over the message route: "commands" lists them, "command" runs `text`, "models" lists selectable models, "read_file" serves `path`. Absent = a prompt. */
-  op?: "commands" | "command" | "models" | "read_file";
+  /** Control channel over the message route: "commands" lists them, "command" runs `text`, "models" lists selectable models, "read_file" serves `path`, "agy_*" sign this machine's agy CLI in to Google. Absent = a prompt. */
+  op?: "commands" | "command" | "models" | "read_file" | "agy_status" | "agy_login" | "agy_code" | "agy_login_state" | "agy_cancel";
+  loginId?: string;
+  code?: string;
   text?: string;
   path?: string;
   mode?: "prompt" | "steer" | "followUp";

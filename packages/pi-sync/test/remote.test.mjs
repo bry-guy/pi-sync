@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -247,6 +247,7 @@ test("extension relays an ask_user_question prompt, its answer, and pi-summarize
     scopedModels: [],
     modelRegistry: { getAvailable: () => [{ provider: "anthropic", id: "opus", name: "Opus" }, { provider: "openrouter", id: "other" }] },
     isIdle: () => false,
+    isProjectTrusted: () => false,
     sessionManager: {
       getSessionId: () => "s-ask",
       getBranch: () => [],
@@ -301,6 +302,12 @@ test("extension relays an ask_user_question prompt, its answer, and pi-summarize
     assert.deepEqual(await listModels("m1"), [opus, { id: "openrouter/other", provider: "openrouter", label: "other" }, neon]);
     ctx.scopedModels = [{ model: ctx.model }, { model: { provider: "anthropic", id: "opus", name: "Opus" } }];
     assert.deepEqual(await listModels("m2"), [neon, opus]);
+    // enabledModels edited after the session started wins over the scope resolved at startup.
+    const other = { id: "openrouter/other", provider: "openrouter", label: "other" };
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ enabledModels: ["openrouter/*:high"] }));
+    assert.deepEqual(await listModels("m3"), [other, neon]);
+    writeFileSync(join(agentDir, "settings.json"), "{ not json");
+    assert.deepEqual(await listModels("m4"), [neon, opus]);
   } finally {
     await fire("session_shutdown");
     setEnv(savedEnv);

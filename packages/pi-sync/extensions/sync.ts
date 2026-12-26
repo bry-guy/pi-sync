@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveModelScopeWithDiagnostics, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { configPaths, defaultDeviceLabel, loadConfig } from "../src/config.js";
 import { projectFromEntries, projectOfCwd } from "../src/projects.js";
 import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type RemoteMessagePayload } from "../src/remote/host.js";
@@ -297,9 +297,28 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     return result;
   };
 
-  /** The models this session can use: its scoped set, as /model shows first, or everything available. */
-  const remoteModels = (ctx: ExtensionContext) => {
-    const scoped = (ctx.scopedModels ?? []).map((entry) => entry.model);
+  /** The `enabledModels` setting as it is on disk now. pi resolves ctx.scopedModels once at session start, so it goes stale. */
+  const enabledModelsNow = async (ctx: ExtensionContext) => {
+    // --models overrides the setting for the life of the process.
+    if (process.argv.some((arg) => arg === "--models" || arg.startsWith("--models="))) return [];
+    try {
+      const patterns = SettingsManager.create(ctx.cwd, agentDir, { projectTrusted: ctx.isProjectTrusted() }).getEnabledModels();
+      if (!patterns?.length) return [];
+      const catalog = { getAvailable: async () => ctx.modelRegistry.getAvailable() };
+      const { scopedModels } = await resolveModelScopeWithDiagnostics(
+        patterns,
+        catalog as unknown as Parameters<typeof resolveModelScopeWithDiagnostics>[1],
+      );
+      return scopedModels.map((entry) => entry.model);
+    } catch {
+      return [];
+    }
+  };
+
+  /** The models this session can use: the enabled set, else its scoped set, else everything available. */
+  const remoteModels = async (ctx: ExtensionContext) => {
+    const enabled = await enabledModelsNow(ctx);
+    const scoped = enabled.length ? enabled : (ctx.scopedModels ?? []).map((entry) => entry.model);
     const models = scoped.length ? scoped : ctx.modelRegistry.getAvailable();
     const seen = new Set<string>();
     const result: Array<{ id: string; provider: string; label: string }> = [];
@@ -430,7 +449,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         },
         onMessage: async (payload: RemoteMessagePayload) => {
           if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
-          if (payload.op === "models") return { status: 200, body: { models: remoteModels(ctx) } };
+          if (payload.op === "models") return { status: 200, body: { models: await remoteModels(ctx) } };
           if (payload.op === "agy_status") return agyLogin.status();
           if (payload.op === "agy_login") return agyLogin.start();
           if (payload.op === "agy_code") return agyLogin.code(payload.loginId, payload.code);

@@ -116,9 +116,13 @@ export class MachineUsage {
   }
 
   private async check(): Promise<Outcome> {
-    const login = (provider: string) => this.token(provider).catch(() => undefined);
+    const failed: UsageProvider[] = [];
+    const login = (provider: string, id: string, name: string) => this.token(provider).catch(() => {
+      failed.push({ id, name, windows: [], error: "Pi could not renew this sign-in. Sign in again.", updatedAt: new Date().toISOString() });
+      return undefined;
+    });
     const [claude, codex, openrouter, google] = await Promise.all([
-      login("anthropic"), login("openai-codex"), login("openrouter"), this.agyAccount().catch(() => undefined),
+      login("anthropic", "claude", "Claude"), login("openai-codex", "codex", "Codex"), login("openrouter", "openrouter", "OpenRouter"), this.agyAccount().catch(() => undefined),
     ]);
     const codexAccount = codex && chatgptAccount(codex);
     const dir = mkdtempSync(join(tmpdir(), "pi-usage-")); // 0700
@@ -145,7 +149,7 @@ export class MachineUsage {
         const outcome = await this.run(bin, env, accounts);
         if ("missing" in outcome) continue;
         // Without a config CodexBar would fall back to its default provider.
-        if ("providers" in outcome) this.last = { at: Date.now(), providers: providers.length ? outcome.providers : [] };
+        if ("providers" in outcome) this.last = { at: Date.now(), providers: [...(providers.length ? outcome.providers : []), ...failed] };
         return outcome;
       }
       return { missing: true };

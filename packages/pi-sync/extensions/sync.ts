@@ -68,7 +68,9 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
 
   let remoteHost: RemoteHost | undefined;
   const agyLogin = new AgyLogin();
-  const machineUsage = new MachineUsage();
+  const machineUsage = new MachineUsage({
+    token: async (provider) => remoteCtx?.modelRegistry.getApiKeyForProvider(provider),
+  });
   let remoteCtx: ExtensionContext | undefined;
   let pendingQuestion: { toolCallId: string; questions: unknown[] } | undefined;
   let waitingDialog: string | undefined;

@@ -69,7 +69,8 @@ test("usage: CodexBar gets Pi's current tokens for the accounts signed in, and n
   const jwt = `x.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } })).toString("base64url")}.x`;
   const { bin, dir } = fake(t, 'd="$(dirname "$0")"; cat "$CODEXBAR_CONFIG" > "$d/config"; cat "$CODEX_HOME/auth.json" > "$d/codex"; echo "$CODEXBAR_CLAUDE_OAUTH_TOKEN $CODEX_HOME" > "$d/env"; cat "$d/out.json"');
   const tokens = { anthropic: "sk-ant-oat01-a", "openai-codex": jwt };
-  await new MachineUsage({ token: async (p) => { if (p === "openrouter") throw new Error("no login"); return tokens[p]; }, agyAccount: async () => "me@example.com", bins: [bin] }).report();
+  const { body } = await new MachineUsage({ token: async (p) => { if (p === "openrouter") throw new Error("no login"); return tokens[p]; }, agyAccount: async () => "me@example.com", bins: [bin] }).report();
+  assert.match(body.providers.find((p) => p.id === "openrouter").error, /Sign in again/, "a login Pi cannot renew is reported, not left out");
   const read = (name) => readFileSync(join(dir, name), "utf8");
   assert.deepEqual(JSON.parse(read("config")).providers.map((p) => p.id), ["claude", "codex", "antigravity"]);
   assert.deepEqual(JSON.parse(read("codex")).tokens, { access_token: jwt, account_id: "acct-1" });

@@ -1,24 +1,24 @@
 # pi-sync
 
-`pi-sync` is a bry-guy-owned self-hosted, single-user synchronization service and Pi package for carrying Pi conversations between CLI installations and host applications such as pi-web. It wraps and extends Pi from `@earendil-works/pi-coding-agent`.
+`pi-sync` is a bry-guy-owned self-hosted, single-user remote-control relay and Pi package for connecting live `pi` CLI sessions and machine daemons (`pi-sync-host`) to controllers such as `pi-web`. It wraps and extends Pi from `@earendil-works/pi-coding-agent`.
 
-The repository contains the v1 Go daemon (`pi-syncd`), reusable TypeScript client and JSONL session adapter, Pi extension and skill, protocol fixtures, and generic container/Kubernetes release artifacts.
+The repository contains the Go relay daemon (`pi-syncd`), the Pi extension (`extensions/sync.ts`) and machine host daemon (`pi-sync-host`), and generic container/Kubernetes release artifacts.
 
 ## Run pi-syncd
 
-`pi-syncd` is the sync server. It keeps conversations as files under `PI_SYNC_DATA_DIR`, gives one device the lease for a conversation's running turn, and relays remote-control requests from pi-web. The HTTP API is in [`protocol/v1/http.md`](protocol/v1/http.md).
+`pi-syncd` is a stateless in-memory remote-control relay. It tracks connected live sessions and machine daemons in memory, streams live events over SSE, and relays remote-control commands and read-only archived transcript lookups from controllers such as `pi-web`. The HTTP API is in [`protocol/v1/http.md`](protocol/v1/http.md).
 
 From a checkout, it listens on `127.0.0.1:8080` by default:
 
 ```sh
 mise run test
-PI_SYNC_DATA_DIR=.pi-sync-data go run ./cmd/pi-syncd
+go run ./cmd/pi-syncd
 ```
 
 Or run the image, `ghcr.io/bry-guy/pi-syncd`:
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -v pi-syncd-data:/data ghcr.io/bry-guy/pi-syncd:<tag>
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/bry-guy/pi-syncd:<tag>
 ```
 
 Image tags: `sha-<12-char commit>` for `main`, `branch-<name>-<12-char commit>` for `feature/*` branches, and the version for `v*.*.*` tags.
@@ -26,10 +26,8 @@ Image tags: `sha-<12-char commit>` for `main`, `branch-<name>-<12-char commit>` 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PI_SYNC_LISTEN` | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | Address to listen on |
-| `PI_SYNC_DATA_DIR` | `.pi-sync-data` (image: `/data`) | Where conversations are stored |
-| `PI_SYNC_TOKEN` | unset | When set, sync requests need `Authorization: Bearer <token>`. `/v1/health` stays open |
-| `PI_SYNC_REMOTE_TOKEN` | unset | When set, enables the relay (`/v1/remote/*`): remote control of unsynchronized sessions, and the live text of a synchronized conversation's running turn (watch-only: the relay refuses every command for it). pi-web sends this token; a device reads one conversation's text at `/v1/remote/watch/<id>` with `PI_SYNC_TOKEN` |
-| `PI_SYNC_RETENTION_DAYS` | `14` | Deletes conversations unused for this many days. `0` keeps them forever |
+| `PI_SYNC_TOKEN` | unset | When set, host routes (`/v1/remote/host/*`) require `Authorization: Bearer <token>`. `/v1/health` stays open |
+| `PI_SYNC_REMOTE_TOKEN` | unset | When set, enables the relay (`/v1/remote/*`) and authenticates controller routes (`/v1/remote/sessions*`, `/v1/remote/machines*`, `/v1/remote/events`) with `Authorization: Bearer <token>`. When unset, `/v1/remote/*` returns `404` |
 
 `GET /v1/health` returns `buildId`, the commit the image was built from (`unknown` for a plain `go run`).
 
@@ -45,7 +43,7 @@ pi install git:github.com/bry-guy/pi-sync
 
 For a local checkout, run `pi install .` from the repository root instead.
 
-Set `PI_SYNC_SERVER_URL` to your pi-syncd server, and `PI_SYNC_TOKEN` when the server requires one. Settings, `/sync` commands, and sync behavior are in [`packages/pi-sync/README.md`](packages/pi-sync/README.md).
+Set `PI_SYNC_SERVER_URL` to your `pi-syncd` server, and `PI_SYNC_TOKEN` when the server requires one. Settings, `/remote` commands, and `pi-sync-host` configuration are in [`packages/pi-sync/README.md`](packages/pi-sync/README.md).
 
 ## Deployment
 

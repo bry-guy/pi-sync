@@ -255,6 +255,7 @@ export class MachineHostDaemon {
   private refreshTimer?: ReturnType<typeof setInterval>;
   private cache = new Map<string, ParsedSessionCache>();
   private lastProjectsJson = "";
+  private lastRegisteredAt = 0;
 
   constructor(options: MachineHostDaemonOptions) {
     this.hostId = options.hostId || `machine-${randomUUID()}`;
@@ -291,7 +292,7 @@ export class MachineHostDaemon {
       if (!this.registered || this.stopped) return;
       const projects = this.currentProjects();
       const json = JSON.stringify(projects);
-      if (json !== this.lastProjectsJson) {
+      if (json !== this.lastProjectsJson || Date.now() - this.lastRegisteredAt >= 5 * 60_000) {
         void this.registerOnce().catch(() => {
           this.registered = false;
         });
@@ -789,10 +790,11 @@ export class MachineHostDaemon {
       method: "POST",
       headers: this.headers(true),
       body: JSON.stringify(meta),
-      signal: this.pollAbort?.signal,
+      signal: fetchSignal(this.pollAbort, 15_000),
     });
     if (res.status === 404) return "disabled";
     if (!res.ok) return "retry";
+    this.lastRegisteredAt = Date.now();
     return "ok";
   }
 
@@ -827,6 +829,7 @@ export class MachineHostDaemon {
 
   private async runLoop(): Promise<void> {
     let backoffMs = 500;
+    let reRegisteredAfterGone = false;
     while (!this.stopped) {
       this.pollAbort = new AbortController();
       try {
@@ -848,14 +851,27 @@ export class MachineHostDaemon {
           this.setStatus("online");
         }
 
+        const pollTimeoutMs = (this.pollWaitSec + 15) * 1000;
+        const pollStartedAt = Date.now();
         const res = await this.fetchImpl(
           `${this.baseUrl}/v1/remote/host/poll?hostId=${encodeURIComponent(this.hostId)}&wait=${this.pollWaitSec}`,
-          { method: "GET", headers: this.headers(), signal: this.pollAbort.signal },
+          { method: "GET", headers: this.headers(), signal: fetchSignal(this.pollAbort, pollTimeoutMs) },
         );
         if (res.status === 404) {
           this.registered = false;
           this.setStatus("disabled");
           await sleep(30_000, this.pollAbort.signal);
+          continue;
+        }
+        if (res.status === 410) {
+          this.registered = false;
+          if (!reRegisteredAfterGone) {
+            reRegisteredAfterGone = true;
+            continue;
+          }
+          this.setStatus("offline");
+          await sleep(backoffMs, this.pollAbort.signal);
+          backoffMs = Math.min(15_000, backoffMs * 2);
           continue;
         }
         if (!res.ok) {
@@ -865,7 +881,12 @@ export class MachineHostDaemon {
           backoffMs = Math.min(15_000, backoffMs * 2);
           continue;
         }
+        reRegisteredAfterGone = false;
         backoffMs = 500;
+        // If wall-clock time jumped (e.g. laptop sleep/wake), re-register on the next iteration in case the relay reaped us.
+        if (Date.now() - pollStartedAt > pollTimeoutMs) {
+          this.registered = false;
+        }
         const data = (await res.json()) as { commands?: MachineCommand[] };
         for (const cmd of data.commands ?? []) {
           void this.handleCommand(cmd).then((reply) => this.postReply(cmd.reqId, reply));
@@ -879,6 +900,11 @@ export class MachineHostDaemon {
       }
     }
   }
+}
+
+function fetchSignal(abort: AbortController | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return abort ? AbortSignal.any([abort.signal, timeout]) : timeout;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

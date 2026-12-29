@@ -316,6 +316,19 @@ func TestMachineRegistrationSSEAndRPCs(t *testing.T) {
 	if evGone.event != "machines" || evGone.data != `{"machines":[]}` {
 		t.Fatalf("expected empty machines after sweep, got %+v", evGone)
 	}
+
+	// Polling after being swept must return 410 Gone so the host re-registers instead of polling an empty state forever.
+	stalePoll := doJSON(t, http.MethodGet, ts.URL+"/v1/remote/host/poll?hostId=m-tau-2&wait=1", "sync-tok", nil)
+	stalePoll.Body.Close()
+	if stalePoll.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone for swept host poll, got %d", stalePoll.StatusCode)
+	}
+	relay.mu.Lock()
+	_, ghostExists := relay.hosts["m-tau-2"]
+	relay.mu.Unlock()
+	if ghostExists {
+		t.Fatalf("stale poll must not recreate an unregistered host entry")
+	}
 }
 
 func TestEventReplayAndResync(t *testing.T) {

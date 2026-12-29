@@ -315,3 +315,54 @@ test("extension relays an ask_user_question prompt, its answer, and pi-summarize
     rmSync(agentDir, { recursive: true, force: true });
   }
 });
+
+test("RemoteHost re-registers immediately when poll returns 410 Gone", async () => {
+  let registrations = 0;
+  let polls = 0;
+  const statuses = [];
+  const fakeFetch = async (url, init) => {
+    const u = new URL(url);
+    if (init?.method === "POST" && u.pathname === "/v1/remote/host/register") {
+      registrations++;
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (init?.method === "GET" && u.pathname === "/v1/remote/host/poll") {
+      polls++;
+      if (polls === 1) {
+        return new Response(JSON.stringify({ error: "host_not_registered" }), { status: 410, headers: { "content-type": "application/json" } });
+      }
+      await new Promise((resolve) => {
+        if (init?.signal?.aborted) return resolve();
+        init?.signal?.addEventListener("abort", resolve, { once: true });
+      });
+      throw new Error("aborted");
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const host = new RemoteHost({
+    baseUrl: "http://127.0.0.1:9999",
+    token: "sync-tok",
+    pollWaitSec: 1,
+    meta: { sessionId: "s-gone", device: "macbookpro", cwd: "/Users/brain", streaming: false },
+    fetch: fakeFetch,
+    onStatus: (s) => statuses.push(s),
+    handlers: {
+      onTranscript: () => ({ status: 200, body: { entries: [] } }),
+      onMessage: () => ({ status: 200, body: { ok: true } }),
+      onStop: () => ({ status: 200, body: { ok: true } }),
+      onAnswerQuestion: () => ({ status: 200, body: { ok: true } }),
+    },
+  });
+
+  host.start();
+  const deadline = Date.now() + 2000;
+  while (registrations < 2 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await host.stop();
+
+  assert.equal(registrations, 2);
+  assert.ok(polls >= 2);
+  assert.deepEqual(statuses, ["online"]);
+});

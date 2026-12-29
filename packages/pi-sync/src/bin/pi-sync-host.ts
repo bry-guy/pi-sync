@@ -72,6 +72,8 @@ const allowedDirs =
     ? args["allowed-dirs"].split(":").map((s) => s.trim()).filter(Boolean)
     : config.allowedDirs;
 
+const log = (msg: string) => console.log(`${new Date().toISOString()} [pi-sync-host] ${msg}`);
+
 const daemon = new MachineHostDaemon({
   baseUrl,
   token: process.env.PI_SYNC_TOKEN?.trim() || undefined,
@@ -84,7 +86,7 @@ const daemon = new MachineHostDaemon({
   piBin: typeof args["pi-bin"] === "string" ? args["pi-bin"] : process.env.PI_SYNC_PI_BIN,
   herdrBin: typeof args["herdr-bin"] === "string" ? args["herdr-bin"] : process.env.PI_SYNC_HERDR_BIN,
   onStatus: (status) => {
-    console.log(`[pi-sync-host] device=${device} spawn=${allowSpawn ? "on" : "off"} status=${status}`);
+    log(`device=${device} spawn=${allowSpawn ? "on" : "off"} status=${status}`);
   },
 });
 
@@ -92,12 +94,12 @@ let shuttingDown = false;
 const shutdown = () => {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log("[pi-sync-host] shutting down...");
+  log("shutting down...");
   void daemon.stop().finally(() => process.exit(0));
 };
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 process.on("SIGHUP", shutdown);
 
-console.log(`[pi-sync-host] starting device=${device} url=${baseUrl} spawn=${allowSpawn ? "on" : "off"}`);
+log(`starting device=${device} url=${baseUrl} spawn=${allowSpawn ? "on" : "off"}`);
 daemon.start();

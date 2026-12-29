@@ -205,3 +205,53 @@ if (args[0] === "workspace" && args[1] === "list") {
   assert.equal(calls.length, 3);
   assert.deepEqual(calls[2], ["pane", "run", "w2:p9", `'pi' --session '${sessionFile}'`]);
 });
+
+test("MachineHostDaemon re-registers immediately when poll returns 410 Gone", async () => {
+  const env = setupEnv();
+  let registrations = 0;
+  let polls = 0;
+  const statuses = [];
+  const fakeFetch = async (url, init) => {
+    const u = new URL(url);
+    if (init?.method === "POST" && u.pathname === "/v1/remote/host/machine") {
+      registrations++;
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (init?.method === "GET" && u.pathname === "/v1/remote/host/poll") {
+      polls++;
+      if (polls === 1) {
+        return new Response(JSON.stringify({ error: "host_not_registered" }), { status: 410, headers: { "content-type": "application/json" } });
+      }
+      // Block on subsequent polls until stopped.
+      await new Promise((resolve) => {
+        if (init?.signal?.aborted) return resolve();
+        init?.signal?.addEventListener("abort", resolve, { once: true });
+      });
+      throw new Error("aborted");
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const daemon = new MachineHostDaemon({
+    baseUrl: "http://127.0.0.1:9999",
+    device: "macbookpro",
+    agentDir: env.agentDir,
+    projectsDir: env.projectsDir,
+    homeDir: env.homeDir,
+    allowSpawn: true,
+    pollWaitSec: 1,
+    fetch: fakeFetch,
+    onStatus: (s) => statuses.push(s),
+  });
+
+  daemon.start();
+  const deadline = Date.now() + 2000;
+  while (registrations < 2 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await daemon.stop();
+
+  assert.equal(registrations, 2);
+  assert.ok(polls >= 2);
+  assert.deepEqual(statuses, ["online"]);
+});

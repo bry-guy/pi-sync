@@ -96,6 +96,7 @@ const IMMEDIATE_EVENTS = new Set([
   "waiting_dialog",
   "working_message",
   "summary",
+  "subagent_activity",
   "compaction_start",
   "compaction_end",
   "session_meta",

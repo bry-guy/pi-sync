@@ -8,6 +8,7 @@ import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type Remot
 import { AgyLogin } from "../src/remote/agy-login.js";
 import { MachineUsage } from "../src/remote/usage.js";
 import { readRemoteFile } from "../src/remote/files.js";
+import { RemoteSubagentTracker, SUBAGENT_CHANNELS } from "../src/remote/subagents.js";
 import { trimTranscriptEntries } from "../src/remote/transcript.js";
 
 const REMOTE_ENTRY = "pi-remote-control";
@@ -76,6 +77,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   let waitingDialog: string | undefined;
   let pendingRemoteClientMsgId: string | undefined;
   let liveParentId: string | null = null;
+  const subagents = new RemoteSubagentTracker();
   let warnedConfig = false;
   let restoreNotify: (() => void) | undefined;
   let ownNotice = false;
@@ -449,6 +451,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
                 ? { truncated: true, omittedEntries: trimmed.omittedEntries, totalEntries: trimmed.totalEntries }
                 : {}),
               streamingMessage: unsavedMessage(host, ctx),
+              subagents: subagents.snapshot(),
             },
           };
         },
@@ -582,6 +585,16 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     }
   });
 
+  for (const channel of SUBAGENT_CHANNELS) {
+    const eventType = channel.slice("subagents:".length);
+    pi.events.on(channel, (raw: unknown) => {
+      const data = subagents.applyEvent(eventType, raw);
+      if (data && remoteHost) {
+        remoteHost.pushEvent({ type: "subagent_activity", eventType, data });
+      }
+    });
+  }
+
   pi.registerCommand("remote", {
     description: "Enable, disable, or inspect remote control for this session",
     handler: async (args, ctx) => {
@@ -628,9 +641,13 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     else void stopRemoteHost(ctx);
   };
 
-  pi.on("session_start", async (_event, ctx) => onSessionReady(ctx));
+  pi.on("session_start", async (_event, ctx) => {
+    subagents.captureParent(ctx.sessionManager.getLeafId?.());
+    onSessionReady(ctx);
+  });
 
   pi.on("agent_start", async (_event, ctx) => {
+    subagents.captureParent(ctx.sessionManager.getLeafId?.());
     if (!remoteHost) return;
     remoteHost.updateMeta(remoteStatePatch(ctx, { streaming: true }));
     remoteHost.pushEvent({ type: "turn_start" });
@@ -697,7 +714,8 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("tool_execution_start", async (event) => {
+  pi.on("tool_execution_start", async (event, ctx) => {
+    subagents.captureParent(ctx.sessionManager.getLeafId?.());
     if (!remoteHost) return;
     const e = event as { toolCallId?: string; toolName?: string; args?: unknown };
     remoteHost.pushEvent({ type: "tool_start", toolId: e.toolCallId, name: e.toolName, args: e.args });
@@ -751,10 +769,12 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_before_switch", async (_event, ctx) => {
+    subagents.clear();
     await stopRemoteHost(ctx);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    subagents.clear();
     await stopRemoteHost(ctx);
   });
 }

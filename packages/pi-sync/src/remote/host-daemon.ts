@@ -914,7 +914,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener("abort", onAbort);
       resolvePromise();
     }, ms);
-    timer.unref?.();
+    // Keep the timer ref'd so the standalone pi-sync-host process does not exit with code 0 during reconnect backoff;
+    // stop() aborts the signal and clears the timer immediately.
     const onAbort = () => {
       clearTimeout(timer);
       resolvePromise();

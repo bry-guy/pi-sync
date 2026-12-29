@@ -251,7 +251,7 @@ export class RemoteHost {
       method: "POST",
       headers: this.headers(true),
       body: JSON.stringify(this.meta),
-      signal: this.pollAbort?.signal,
+      signal: fetchSignal(this.pollAbort, 15_000),
     });
     if (res.status === 404) return "disabled";
     if (!res.ok) return "retry";
@@ -264,6 +264,7 @@ export class RemoteHost {
 
   private async runLoop(): Promise<void> {
     let backoffMs = 500;
+    let reRegisteredAfterGone = false;
     while (!this.stopped) {
       this.pollAbort = new AbortController();
       try {
@@ -284,12 +285,23 @@ export class RemoteHost {
 
         const res = await this.fetchImpl(
           `${this.baseUrl}/v1/remote/host/poll?hostId=${encodeURIComponent(this.hostId)}&wait=${this.pollWaitSec}`,
-          { method: "GET", headers: this.headers(), signal: this.pollAbort.signal },
+          { method: "GET", headers: this.headers(), signal: fetchSignal(this.pollAbort, (this.pollWaitSec + 15) * 1000) },
         );
         if (res.status === 404) {
           this.registered = false;
           this.setStatus("disabled");
           return;
+        }
+        if (res.status === 410) {
+          this.registered = false;
+          if (!reRegisteredAfterGone) {
+            reRegisteredAfterGone = true;
+            continue;
+          }
+          this.setStatus("offline");
+          await this.sleep(backoffMs);
+          backoffMs = Math.min(10_000, backoffMs * 2);
+          continue;
         }
         if (!res.ok) {
           this.registered = false;
@@ -298,6 +310,7 @@ export class RemoteHost {
           backoffMs = Math.min(10_000, backoffMs * 2);
           continue;
         }
+        reRegisteredAfterGone = false;
         backoffMs = 500;
         this.setStatus("online");
         const data = (await res.json()) as { commands?: RemoteCommand[] };
@@ -419,4 +432,9 @@ export class RemoteHost {
       this.pollAbort?.signal.addEventListener("abort", onAbort, { once: true });
     });
   }
+}
+
+function fetchSignal(abort: AbortController | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return abort ? AbortSignal.any([abort.signal, timeout]) : timeout;
 }

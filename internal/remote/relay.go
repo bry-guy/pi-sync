@@ -489,7 +489,15 @@ func (r *Relay) handleHostPoll(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.mu.Lock()
-	h := r.ensureHostLocked(hostID)
+	h, ok := r.hosts[hostID]
+	if !ok || (h.machine == nil && len(h.sessions) == 0) {
+		if ok && h.polling == 0 {
+			delete(r.hosts, hostID)
+		}
+		r.mu.Unlock()
+		writeErr(w, http.StatusGone, "host_not_registered", "host is not registered; re-register before polling")
+		return
+	}
 	h.lastSeen = r.now()
 	if len(h.commands) > 0 {
 		cmds := h.commands

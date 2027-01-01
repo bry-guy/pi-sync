@@ -9,6 +9,8 @@ Remote control extension and machine host daemon (`pi-sync-host`) for `pi`.
 - **Live sessions** (`extensions/sync.ts`): Every interactive `pi` session connects outbound to `pi-syncd` over `/v1/remote/*` (including inside `pi-projects` folders, reporting `project` metadata) and accepts prompts, stop, model/thinking changes, questionnaire answers, and close commands.
 - **Machine host daemon** (`pi-sync-host`): Runs once per machine (always-on on `tau`, opt-in on laptops) to expose inactive `.jsonl` session history, read-only archived transcripts, and allowlisted spawn/resume inside `herdr` tabs.
 
+In pi-web, `/login` from a live session can start ChatGPT Codex device-code login on that session's machine. Only the public verification link, user code, and status are relayed. The Pi SDK stores the OAuth credentials locally, and the device's session refreshes its available models. The login is cancelled when the session ends or the controller stops polling. Antigravity's separate `agy` sign-in is unchanged.
+
 ## Configuration
 
 Settings live in `~/.pi/agent/pi-sync.json` and can be overridden with environment variables:

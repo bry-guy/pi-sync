@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RemoteSubagentTracker } from "../dist/src/remote/subagents.js";
+import { RemoteSubagentTracker, SUBAGENT_CHANNELS } from "../dist/src/remote/subagents.js";
 
 test("tracks lifecycle, throttles progress, redacts secrets, and supports resuming/updates", () => {
   let clock = 1_700_000_000_000;
@@ -54,4 +54,23 @@ test("tracks lifecycle, throttles progress, redacts secrets, and supports resumi
   assert.equal(snap.length, 1);
   assert.equal(snap[0].runId, "a1");
   assert.equal(snap[0].status, "running");
+  assert.equal(snap[0].startedAt, new Date(clock).toISOString());
+  assert.notEqual(snap[0].startedAt, started.startedAt);
 });
+
+for (const [native, expected] of [["completed", "completed"], ["error", "failed"], ["stopped", "cancelled"]]) {
+  test(`resumed lifecycle delivers ${native} outcomes`, () => {
+    assert.ok(SUBAGENT_CHANNELS.includes("subagents:resumed"));
+    const tracker = new RemoteSubagentTracker();
+    tracker.applyEvent("started", { id: "a1", description: "Inspect" });
+    tracker.applyEvent("completed", { id: "a1", status: "completed", result: "Original result" });
+    tracker.applyEvent("resuming", { id: "a1", description: "Inspect" });
+    const result = tracker.applyEvent("resumed", { id: "a1", status: native, result: "New outcome", toolUses: 5 });
+    assert.equal(result.status, expected);
+    assert.equal(result.summary, "New outcome");
+    assert.equal(result.activity, undefined);
+    assert.equal(result.toolCount, 5);
+    assert.equal(tracker.applyEvent("update", { id: "a1", message: "late" }), null);
+    assert.deepEqual(tracker.snapshot(), [result]);
+  });
+}

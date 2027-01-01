@@ -5,6 +5,7 @@ export const SUBAGENT_CHANNELS = [
   "subagents:created",
   "subagents:started",
   "subagents:resuming",
+  "subagents:resumed",
   "subagents:progress",
   "subagents:update",
   "subagents:steered",
@@ -86,8 +87,11 @@ function eventStatus(value: unknown, eventType: string, details: Record<string, 
   if (type === "started" || type === "resuming" || type === "progress" || type === "update" || type === "compacted" || type === "steered") {
     return "running";
   }
-  if (type === "completed") return "completed";
-  if (type === "failed") return "failed";
+  if (type === "completed" || type === "failed" || type === "resumed") {
+    const fallback = type === "failed" || details.error ? "failed" : "completed";
+    const status = normalizeStatus(value, fallback);
+    return TERMINAL.has(status) ? status : fallback;
+  }
   if (!value && details.error !== undefined) return "failed";
   if (!value && (details.result !== undefined || details.resultPreview !== undefined)) return "completed";
   return normalizeStatus(value, "running");
@@ -95,7 +99,7 @@ function eventStatus(value: unknown, eventType: string, details: Record<string, 
 
 function terminalSummary(value: Record<string, unknown>, status: string): string {
   if (!TERMINAL.has(status)) return "";
-  const raw = value.resultPreview ?? value.result ?? value.error ?? value.summary ?? "";
+  const raw = value.resultPreview || value.result || value.error || value.summary || "";
   let output = redactSubagentText(raw, "");
   const rawStatus = String(value.status || "").toLowerCase();
   if (rawStatus === "aborted" && output) output = `Aborted before completion. ${output}`;
@@ -131,14 +135,11 @@ export class RemoteSubagentTracker {
     }
 
     const existing = this.records.get(runId);
-    const terminalEvent = type === "completed" || type === "failed";
     const resuming = type === "resuming";
-    if (existing && TERMINAL.has(existing.status) && !resuming && (!terminalEvent || existing.status !== type)) {
-      return null;
-    }
+    const status = eventStatus(input.status, type, input);
+    if (existing && TERMINAL.has(existing.status) && !resuming && existing.status !== status) return null;
 
     const nowIso = new Date(this.now()).toISOString();
-    const status = eventStatus(input.status, type, input);
     if (existing && existing.status === "running" && status === "queued") return null;
 
     const revision = (existing?.revision ?? 0) + 1;
@@ -149,7 +150,8 @@ export class RemoteSubagentTracker {
     const groupId = cleanId(input.groupId ?? existing?.groupId, "");
     const parentMessageId = cleanId(input.parentMessageId ?? existing?.parentMessageId ?? this.parentMessageId, "root") || "root";
     const createdAt = cleanIso(input.createdAt ?? input.startedAt ?? input.timestamp, existing?.createdAt ?? nowIso) ?? nowIso;
-    const startedAt = cleanIso(input.startedAt, existing?.startedAt ?? (status === "running" ? nowIso : null));
+    const previousStart = resuming ? null : existing?.startedAt;
+    const startedAt = cleanIso(input.startedAt, previousStart ?? (status === "running" ? nowIso : null));
     const endedAt = resuming
       ? null
       : cleanIso(input.endedAt ?? input.completedAt, TERMINAL.has(status) ? nowIso : (existing?.endedAt ?? null));

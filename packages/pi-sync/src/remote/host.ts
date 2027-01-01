@@ -30,10 +30,12 @@ export interface RemoteReply {
 
 export interface RemoteMessagePayload {
   /** Control channel over the message route: "commands" lists them, "command" runs `text`, "models" lists selectable models, "read_file" serves `path`, "usage" reports subscription quotas, "agy_*" sign this machine's agy CLI in to Google. Absent = a prompt. */
-  op?: "commands" | "command" | "models" | "read_file" | "usage" | "agy_status" | "agy_login" | "agy_code" | "agy_login_state" | "agy_cancel";
+  op?: "commands" | "command" | "models" | "read_file" | "usage" | "agy_status" | "agy_login" | "agy_code" | "agy_login_state" | "agy_cancel" | "provider_login_start" | "provider_login_state" | "provider_login_cancel";
   /** With "usage": check again even if the last result is recent. */
   refresh?: boolean;
   loginId?: string;
+  loginHostId?: string;
+  providerId?: string;
   code?: string;
   text?: string;
   path?: string;

@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveModelScopeWithDiagnostics, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, resolveModelScopeWithDiagnostics, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { configPaths, defaultDeviceLabel, loadConfig } from "../src/config.js";
 import { projectFromEntries, projectOfCwd } from "../src/projects.js";
 import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type RemoteMessagePayload } from "../src/remote/host.js";
 import { AgyLogin } from "../src/remote/agy-login.js";
+import { loginCodexOnMachine, ProviderLogin } from "../src/remote/provider-login.js";
 import { MachineUsage } from "../src/remote/usage.js";
 import { readRemoteFile } from "../src/remote/files.js";
 import { RemoteSubagentTracker, SUBAGENT_CHANNELS } from "../src/remote/subagents.js";
@@ -68,6 +69,7 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   const deviceLabel = config.deviceLabel || defaultDeviceLabel(agentDir);
 
   let remoteHost: RemoteHost | undefined;
+  let providerLogin: ProviderLogin | undefined;
   const agyLogin = new AgyLogin();
   const machineUsage = new MachineUsage({
     token: async (provider) => remoteCtx?.modelRegistry.getApiKeyForProvider(provider),
@@ -230,6 +232,8 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
   const stopRemoteHost = async (ctx?: ExtensionContext) => {
     const active = remoteHost;
     agyLogin.stop();
+    providerLogin?.stop();
+    providerLogin = undefined;
     machineUsage.stop();
     const prevCtx = ctx ?? remoteCtx;
     remoteHost = undefined;
@@ -416,6 +420,11 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     const sessionId = ctx.sessionManager.getSessionId();
     remoteCtx = ctx;
     forwardNotices(ctx);
+    const login = providerLogin = new ProviderLogin(interaction => loginCodexOnMachine(
+      () => ModelRuntime.create({ refreshOnCreate: false, signal: interaction.signal }),
+      ctx.modelRegistry,
+      interaction,
+    ));
     const host: RemoteHost = new RemoteHost({
       baseUrl: url,
       token: process.env.PI_SYNC_TOKEN?.trim() || undefined,
@@ -458,6 +467,9 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         onMessage: async (payload: RemoteMessagePayload) => {
           if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
           if (payload.op === "models") return { status: 200, body: { models: await remoteModels(ctx) } };
+          if (payload.op === "provider_login_start" || payload.op === "provider_login_state" || payload.op === "provider_login_cancel") {
+            return login.handle(payload, host.hostId, remoteHost === host && ctx.isIdle());
+          }
           if (payload.op === "agy_status") return agyLogin.status();
           if (payload.op === "agy_login") return agyLogin.start();
           if (payload.op === "agy_code") return agyLogin.code(payload.loginId, payload.code);

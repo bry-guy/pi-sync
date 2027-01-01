@@ -6,7 +6,7 @@ import { configPaths, defaultDeviceLabel, loadConfig } from "../src/config.js";
 import { projectFromEntries, projectOfCwd } from "../src/projects.js";
 import { RemoteHost, type RemoteAnswerPayload, type RemoteHostStatus, type RemoteMessagePayload } from "../src/remote/host.js";
 import { AgyLogin } from "../src/remote/agy-login.js";
-import { loginCodexOnMachine, ProviderLogin } from "../src/remote/provider-login.js";
+import { listLoginProvidersOnMachine, loginProviderOnMachine, ProviderLogin } from "../src/remote/provider-login.js";
 import { MachineUsage } from "../src/remote/usage.js";
 import { readRemoteFile } from "../src/remote/files.js";
 import { RemoteSubagentTracker, SUBAGENT_CHANNELS } from "../src/remote/subagents.js";
@@ -420,9 +420,11 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
     const sessionId = ctx.sessionManager.getSessionId();
     remoteCtx = ctx;
     forwardNotices(ctx);
-    const login = providerLogin = new ProviderLogin(interaction => loginCodexOnMachine(
+    const login = providerLogin = new ProviderLogin((providerId, authType, interaction) => loginProviderOnMachine(
       () => ModelRuntime.create({ refreshOnCreate: false, signal: interaction.signal }),
       ctx.modelRegistry,
+      providerId,
+      authType,
       interaction,
     ));
     const host: RemoteHost = new RemoteHost({
@@ -467,7 +469,28 @@ export default function piSyncExtension(pi: ExtensionAPI): void {
         onMessage: async (payload: RemoteMessagePayload) => {
           if (payload.op === "commands") return { status: 200, body: { commands: remoteCommands() } };
           if (payload.op === "models") return { status: 200, body: { models: await remoteModels(ctx) } };
-          if (payload.op === "provider_login_start" || payload.op === "provider_login_state" || payload.op === "provider_login_cancel") {
+          if (payload.op === "provider_login_providers") {
+            const providers = await listLoginProvidersOnMachine(
+              () => ModelRuntime.create({ refreshOnCreate: false }),
+              async () => {
+                const statusReply = await agyLogin.status();
+                if (statusReply.status !== 200 || !statusReply.body || typeof statusReply.body !== "object") return null;
+                const body = statusReply.body as { installed?: unknown; signedIn?: unknown; account?: unknown };
+                return {
+                  installed: body.installed === true,
+                  signedIn: body.signedIn === true,
+                  ...(typeof body.account === "string" ? { account: body.account } : {}),
+                };
+              },
+            );
+            return { status: 200, body: { providers } };
+          }
+          if (
+            payload.op === "provider_login_start" ||
+            payload.op === "provider_login_state" ||
+            payload.op === "provider_login_input" ||
+            payload.op === "provider_login_cancel"
+          ) {
             return login.handle(payload, host.hostId, remoteHost === host && ctx.isIdle());
           }
           if (payload.op === "agy_status") return agyLogin.status();
